@@ -38,25 +38,38 @@ export interface GetOrCreateOpts {
   cpuLimit?: string | null;
   memoryRequest?: string | null;
   memoryLimit?: string | null;
-  /** A Codex Job in chatgpt mode: mount the Jobs' ChatGPT sign-in volume. */
-  codexChatgptLogin?: boolean;
+  /** A Job whose harness signs in from a file: mount that sign-in's volume. */
+  jobSignIn?: JobSignIn;
 }
 
 /** Pick (or create) a pod for a run of `workflowId` — see agent-pod-pool's pickPod. */
 /**
- * The PVC holding the Codex ChatGPT sign-in for Jobs (`codex login
- * --device-auth` with `CODEX_HOME=$HOME/.codex-chatgpt`, once). Job pods are
- * disposable, so the sign-in lives on its own volume, separate from the repo
- * pods' so the two logins never race on the same refresh token.
+ * Job pods are disposable, so a harness that signs in from a file keeps that
+ * sign-in on its own PVC, apart from the repo pods' home.
+ *
+ * - codex-chatgpt: `codex login --device-auth` with
+ *   `CODEX_HOME=$HOME/.codex-chatgpt`, once. A separate login from the repo
+ *   pods' so the two never race on the same refresh token.
+ * - gemini-google: the Antigravity `antigravity-oauth-token`; agyCommand links
+ *   it into `$HOME/.gemini/antigravity-cli`, whose other state stays per pod.
  */
-export const CODEX_CHATGPT_JOBS_PVC = "optio-codex-chatgpt-jobs";
-const CODEX_CHATGPT_HOME = "/home/agent/.codex-chatgpt";
+export const JOB_SIGN_INS = {
+  "codex-chatgpt": {
+    persistentVolumeClaim: "optio-codex-chatgpt-jobs",
+    mountPath: "/home/agent/.codex-chatgpt",
+  },
+  "gemini-google": {
+    persistentVolumeClaim: "optio-gemini-google-jobs",
+    mountPath: "/home/agent/.gemini-google",
+  },
+} as const;
+export type JobSignIn = keyof typeof JOB_SIGN_INS;
 
 /** A pod without the sign-in volume must not serve a run that needs it. */
 function isolationKeyOf(opts: GetOrCreateOpts): string {
   return podIsolationKey(
-    opts.codexChatgptLogin
-      ? { ...opts, credentialProfile: [opts.credentialProfile ?? null, "codex-chatgpt"] }
+    opts.jobSignIn
+      ? { ...opts, credentialProfile: [opts.credentialProfile ?? null, opts.jobSignIn] }
       : opts,
   );
 }
@@ -110,9 +123,7 @@ function podSpec(
     cpuLimit: opts.cpuLimit ?? undefined,
     memoryRequest: opts.memoryRequest ?? undefined,
     memoryLimit: opts.memoryLimit ?? undefined,
-    ...(opts.codexChatgptLogin && {
-      volumes: [{ persistentVolumeClaim: CODEX_CHATGPT_JOBS_PVC, mountPath: CODEX_CHATGPT_HOME }],
-    }),
+    ...(opts.jobSignIn && { volumes: [JOB_SIGN_INS[opts.jobSignIn]] }),
     labels: {
       "optio.workflow-id": workflowId.slice(0, 63),
       "optio.instance-index": String(instanceIndex),

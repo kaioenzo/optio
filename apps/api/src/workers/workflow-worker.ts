@@ -135,6 +135,17 @@ export function buildWorkflowAgentCommand(
 
 // ── Worker ─────────────────────────────────────────────────────────────────────
 
+export function jobSignInFor(
+  agentRuntime: string,
+  env: Record<string, string>,
+): workflowPool.JobSignIn | undefined {
+  if (agentRuntime === "codex" && env.OPTIO_CODEX_AUTH_MODE === "chatgpt") return "codex-chatgpt";
+  if (agentRuntime === "gemini" && env.OPTIO_GEMINI_AUTH_MODE === "google-login") {
+    return "gemini-google";
+  }
+  return undefined;
+}
+
 export function startWorkflowWorker() {
   const worker = new Worker(
     "workflow-runs",
@@ -357,10 +368,7 @@ export function startWorkflowWorker() {
           cpuLimit: envSpec?.cpuLimit ?? null,
           memoryRequest: envSpec?.memoryRequest ?? null,
           memoryLimit: envSpec?.memoryLimit ?? null,
-          codexChatgptLogin:
-            !command &&
-            workflow.agentRuntime === "codex" &&
-            env.OPTIO_CODEX_AUTH_MODE === "chatgpt",
+          jobSignIn: command ? undefined : jobSignInFor(workflow.agentRuntime, env),
         });
 
         // Record the assigned pod on the run so reconcile/zombie code can find
