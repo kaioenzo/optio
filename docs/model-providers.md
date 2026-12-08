@@ -134,5 +134,14 @@ fails at once when that file is missing.
   isolation key). Create the PVC once (ReadWriteOnce, ~10Mi), then sign in once with the same command
   inside a Job pod. It is a separate login from the repo pods', so the two never refresh the same token.
 
+## Gemini Antigravity sign-in in Jobs
+
+With `GEMINI_AUTH_MODE=google-login`, Gemini runs `agy` on the sign-in at
+`$HOME/.gemini/antigravity-cli/antigravity-oauth-token`. Repo pods keep it on their home volume. A Gemini
+Job mounts the PVC `optio-gemini-google-jobs` at `/home/agent/.gemini-google` and runs in a pod of its own;
+each run links `antigravity-oauth-token` from that volume into the Antigravity home, so the rest of agy's
+state stays in the disposable pod. Create the PVC once (ReadWriteOnce, ~10Mi) and put the sign-in file in it
+once, from a repo pod's sign-in or by running `agy` in a Job pod.
+
 Auth mode secrets (`CLAUDE_AUTH_MODE`, `CODEX_AUTH_MODE`, `GEMINI_AUTH_MODE`) are trimmed before use in
 Jobs: a value saved with a trailing newline would otherwise fall back to an API key.

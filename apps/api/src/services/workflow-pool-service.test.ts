@@ -114,7 +114,7 @@ vi.mock("./repo-pool-service.js", () => ({
 }));
 
 import {
-  CODEX_CHATGPT_JOBS_PVC,
+  JOB_SIGN_INS,
   getOrCreateWorkflowPod,
   startRunInPod,
   cleanupIdleWorkflowPods,
@@ -350,14 +350,24 @@ describe("getOrCreateWorkflowPod", () => {
 
 // ── startRunInPod ───────────────────────────────────────────────────
 
-describe("getOrCreateWorkflowPod with the Codex ChatGPT sign-in", () => {
+describe("getOrCreateWorkflowPod with a Job sign-in", () => {
   it("mounts the Jobs' sign-in volume at the Codex ChatGPT home", async () => {
     provisionNewPod();
     mockRuntimeCreate.mockResolvedValueOnce({ id: "k8s-id", name: "optio-wf-wf1-0-abcd" });
-    await getOrCreateWorkflowPod("wf-1", { codexChatgptLogin: true });
+    await getOrCreateWorkflowPod("wf-1", { jobSignIn: "codex-chatgpt" });
     expect(mockRuntimeCreate.mock.calls[0][0].volumes).toEqual([
-      { persistentVolumeClaim: CODEX_CHATGPT_JOBS_PVC, mountPath: "/home/agent/.codex-chatgpt" },
+      {
+        persistentVolumeClaim: "optio-codex-chatgpt-jobs",
+        mountPath: "/home/agent/.codex-chatgpt",
+      },
     ]);
+  });
+
+  it("mounts the Antigravity sign-in volume for a Gemini Job", async () => {
+    provisionNewPod();
+    mockRuntimeCreate.mockResolvedValueOnce({ id: "k8s-id", name: "optio-wf-wf1-0-abcd" });
+    await getOrCreateWorkflowPod("wf-1", { jobSignIn: "gemini-google" });
+    expect(mockRuntimeCreate.mock.calls[0][0].volumes).toEqual([JOB_SIGN_INS["gemini-google"]]);
   });
 
   it("mounts nothing for other Jobs", async () => {
@@ -367,12 +377,13 @@ describe("getOrCreateWorkflowPod with the Codex ChatGPT sign-in", () => {
     expect(mockRuntimeCreate.mock.calls[0][0].volumes).toBeUndefined();
   });
 
-  it("never shares a pod between runs with and without the sign-in", async () => {
+  it("never shares a pod between runs with different sign-ins", async () => {
     podPool.pickPod.mockResolvedValue(workflowPod());
     await getOrCreateWorkflowPod("wf-1", { credentialProfile: ["x"] });
-    await getOrCreateWorkflowPod("wf-1", { credentialProfile: ["x"], codexChatgptLogin: true });
-    const [plain, signedIn] = podPool.pickPod.mock.calls.map((call) => call[2].isolationKey);
-    expect(plain).not.toBe(signedIn);
+    await getOrCreateWorkflowPod("wf-1", { credentialProfile: ["x"], jobSignIn: "codex-chatgpt" });
+    await getOrCreateWorkflowPod("wf-1", { credentialProfile: ["x"], jobSignIn: "gemini-google" });
+    const keys = podPool.pickPod.mock.calls.map((call) => call[2].isolationKey);
+    expect(new Set(keys).size).toBe(3);
   });
 });
 

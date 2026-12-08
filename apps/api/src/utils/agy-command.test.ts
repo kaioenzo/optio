@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -47,6 +47,16 @@ describe("agyCommand", () => {
       code: 0,
       out: "update=1 agy -p hi --output-format stream-json --dangerously-skip-permissions --model gemini-4-neon-high\n",
     });
+  });
+
+  it("links a Job pod's sign-in volume into the Antigravity home", () => {
+    const home = mkdtempSync(join(tmpdir(), "agy-"));
+    mkdirSync(join(home, ".gemini-google"));
+    writeFileSync(join(home, ".gemini-google/antigravity-oauth-token"), "token");
+    expect(run(home).code).toBe(0);
+    expect(readlinkSync(join(home, ".gemini/antigravity-cli/antigravity-oauth-token"))).toBe(
+      join(home, ".gemini-google/antigravity-oauth-token"),
+    );
   });
 
   it("leaves out a model agy does not know, so agy runs its default", () => {
