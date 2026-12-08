@@ -108,6 +108,43 @@ describe("getClaudeUsage — auth failure handling", () => {
     expect(mockPublishEvent).toHaveBeenCalledWith(expect.objectContaining({ type: "auth:failed" }));
   });
 
+  it("reads usage from inference headers when the token lacks user:profile", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 403,
+        text: () =>
+          Promise.resolve('{"error":{"details":{"error_code":"oauth_scope_insufficient"}}}'),
+      })
+      .mockResolvedValue({
+        ok: true,
+        status: 200,
+        headers: new Headers({
+          "anthropic-ratelimit-unified-5h-utilization": "0.26",
+          "anthropic-ratelimit-unified-5h-reset": "1796749800",
+          "anthropic-ratelimit-unified-7d-utilization": "0.07",
+          "anthropic-ratelimit-unified-7d-reset": "1797206400",
+        }),
+      });
+    globalThis.fetch = fetchMock;
+
+    const result = await getClaudeUsage();
+
+    expect(result.available).toBe(true);
+    expect(result.fiveHour).toEqual({
+      utilization: 26,
+      resetsAt: new Date(1796749800 * 1000).toISOString(),
+    });
+    expect(result.sevenDay?.utilization).toBe(7);
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      "https://api.anthropic.com/v1/messages",
+      expect.objectContaining({ method: "POST" }),
+    );
+    expect(mockRecordAuthEvent).not.toHaveBeenCalled();
+    expect(mockPublishEvent).not.toHaveBeenCalled();
+  });
+
   it("does NOT record auth event on non-auth errors (e.g. 500)", async () => {
     globalThis.fetch = vi.fn().mockResolvedValue({
       ok: false,
