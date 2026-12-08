@@ -145,6 +145,32 @@ describe("getClaudeUsage — auth failure handling", () => {
     expect(mockPublishEvent).not.toHaveBeenCalled();
   });
 
+  it("reads usage from inference headers while the usage endpoint is rate-limited", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 429,
+        text: () => Promise.resolve('{"error":{"type":"rate_limit_error"}}'),
+        headers: new Headers({ "retry-after": "3000" }),
+      })
+      .mockResolvedValue({
+        ok: true,
+        status: 200,
+        headers: new Headers({
+          "anthropic-ratelimit-unified-5h-utilization": "0.5",
+          "anthropic-ratelimit-unified-7d-utilization": "0.1",
+        }),
+      });
+    globalThis.fetch = fetchMock;
+
+    const result = await getClaudeUsage();
+
+    expect(result.available).toBe(true);
+    expect(result.fiveHour?.utilization).toBe(50);
+    expect(result.sevenDay?.utilization).toBe(10);
+  });
+
   it("does NOT record auth event on non-auth errors (e.g. 500)", async () => {
     globalThis.fetch = vi.fn().mockResolvedValue({
       ok: false,
@@ -260,6 +286,9 @@ describe("getClaudeUsage — rate limits and transient failures", () => {
     text: () => Promise.resolve("Rate limited"),
   });
 
+  const usageCalls = (fetchMock: ReturnType<typeof vi.fn>) =>
+    fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/api/oauth/usage")).length;
+
   beforeEach(() => {
     vi.clearAllMocks();
     vi.useFakeTimers();
@@ -283,11 +312,11 @@ describe("getClaudeUsage — rate limits and transient failures", () => {
 
     // Every poll inside the backoff window is answered from memory.
     for (let i = 0; i < 5; i++) await getClaudeUsage();
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(usageCalls(fetchMock)).toBe(1);
 
     vi.advanceTimersByTime(61_000);
     await getClaudeUsage();
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(usageCalls(fetchMock)).toBe(2);
   });
 
   it("honors Retry-After for the backoff window", async () => {
@@ -296,10 +325,10 @@ describe("getClaudeUsage — rate limits and transient failures", () => {
     await getClaudeUsage();
     vi.advanceTimersByTime(200_000);
     await getClaudeUsage();
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(usageCalls(fetchMock)).toBe(1);
     vi.advanceTimersByTime(101_000);
     await getClaudeUsage();
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(usageCalls(fetchMock)).toBe(2);
   });
 
   it("serves the last good numbers flagged stale while a refresh fails", async () => {
@@ -325,7 +354,7 @@ describe("getClaudeUsage — rate limits and transient failures", () => {
     fetchMock.mockResolvedValue(good);
     const fresh = await getClaudeUsage();
     expect(fresh.stale).toBeUndefined();
-    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(usageCalls(fetchMock)).toBe(3);
   });
 
   it("does not serve stale numbers after an auth failure", async () => {
