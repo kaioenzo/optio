@@ -157,6 +157,7 @@ export function invalidateUsageCache(): void {
   usageCacheTime = 0;
   lastGoodUsage = null;
   usageBackoffUntil = 0;
+  usageScopeInsufficient = false;
 }
 
 // --- Claude Max usage tracking ---
@@ -219,6 +220,59 @@ let usageBackoffUntil = 0;
 let lastUsageError: string | null = null;
 const USAGE_FAILURE_BACKOFF_MS = 60 * 1000;
 const USAGE_FAILURE_BACKOFF_MAX_MS = 15 * 60 * 1000;
+
+let usageScopeInsufficient = false;
+const USAGE_PROBE_MODEL = "claude-haiku-5-5";
+
+function headerBucket(res: Response, window: "5h" | "7d"): UsageBucket | undefined {
+  const rawUtilization = res.headers.get(`anthropic-ratelimit-unified-${window}-utilization`);
+  if (rawUtilization === null) return undefined;
+  const utilization = Number(rawUtilization);
+  const reset = Number(res.headers.get(`anthropic-ratelimit-unified-${window}-reset`));
+  return {
+    utilization: Number.isFinite(utilization) ? Math.round(utilization * 1000) / 10 : null,
+    resetsAt: Number.isFinite(reset) && reset > 0 ? new Date(reset * 1000).toISOString() : null,
+  };
+}
+
+async function fetchUsageFromInferenceHeaders(token: string): Promise<ClaudeUsageResult | null> {
+  const res = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "anthropic-beta": "oauth-2025-04-20",
+      "anthropic-version": "2023-06-01",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      model: USAGE_PROBE_MODEL,
+      max_tokens: 1,
+      system: "You are Claude Code, Anthropic's official CLI for Claude.",
+      messages: [{ role: "user", content: "ok" }],
+    }),
+  });
+  const fiveHour = headerBucket(res, "5h");
+  const sevenDay = headerBucket(res, "7d");
+  if (!fiveHour && !sevenDay) {
+    logger.warn({ status: res.status }, "Inference response carried no unified rate-limit headers");
+    return null;
+  }
+  return { available: true, fiveHour, sevenDay, sevenDayModels: [] };
+}
+
+function isScopeInsufficient(status: number, body: string): boolean {
+  return status === 403 && body.includes("oauth_scope_insufficient");
+}
+
+function cacheUsage(result: ClaudeUsageResult, now: number): ClaudeUsageResult {
+  result.asOf = new Date(now).toISOString();
+  cachedUsage = result;
+  usageCacheTime = now;
+  lastGoodUsage = result;
+  lastUsageError = null;
+  usageBackoffUntil = 0;
+  return result;
+}
 
 function retryAfterMs(res: Response): number | null {
   const raw = res.headers?.get?.("retry-after");
@@ -289,6 +343,13 @@ export async function getClaudeUsage(): Promise<ClaudeUsageResult> {
   }
 
   try {
+    if (usageScopeInsufficient) {
+      const probed = await fetchUsageFromInferenceHeaders(auth.token);
+      return probed
+        ? cacheUsage(probed, now)
+        : usageFailure("Inference response carried no usage headers", USAGE_FAILURE_BACKOFF_MS);
+    }
+
     const res = await fetch("https://api.anthropic.com/api/oauth/usage", {
       headers: {
         Authorization: `Bearer ${auth.token}`,
@@ -300,6 +361,12 @@ export async function getClaudeUsage(): Promise<ClaudeUsageResult> {
     if (!res.ok) {
       const body = await res.text().catch(() => "");
       logger.warn({ status: res.status, body }, "Failed to fetch Claude usage");
+
+      if (isScopeInsufficient(res.status, body)) {
+        usageScopeInsufficient = true;
+        const probed = await fetchUsageFromInferenceHeaders(auth.token);
+        if (probed) return cacheUsage(probed, now);
+      }
 
       // On auth-failure status codes, surface the failure immediately so the
       // UI shows the re-auth banner without waiting for the next poll cycle.
@@ -350,13 +417,7 @@ export async function getClaudeUsage(): Promise<ClaudeUsageResult> {
         : undefined,
     };
 
-    result.asOf = new Date(now).toISOString();
-    cachedUsage = result;
-    usageCacheTime = now;
-    lastGoodUsage = result;
-    lastUsageError = null;
-    usageBackoffUntil = 0;
-    return result;
+    return cacheUsage(result, now);
   } catch (err) {
     logger.warn({ err }, "Error fetching Claude usage");
     return usageFailure("Failed to reach usage API", USAGE_FAILURE_BACKOFF_MS);
