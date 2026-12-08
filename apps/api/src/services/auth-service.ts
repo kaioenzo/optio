@@ -362,8 +362,8 @@ export async function getClaudeUsage(): Promise<ClaudeUsageResult> {
       const body = await res.text().catch(() => "");
       logger.warn({ status: res.status, body }, "Failed to fetch Claude usage");
 
-      if (isScopeInsufficient(res.status, body)) {
-        usageScopeInsufficient = true;
+      if (isScopeInsufficient(res.status, body) || res.status === 429) {
+        if (res.status !== 429) usageScopeInsufficient = true;
         const probed = await fetchUsageFromInferenceHeaders(auth.token);
         if (probed) return cacheUsage(probed, now);
       }
