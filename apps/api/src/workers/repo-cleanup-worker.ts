@@ -263,6 +263,7 @@ export async function sweepPods(): Promise<void> {
       // - PR review runs: leave alone while in flight, remove after grace period once finished
       // - Neither found: orphan, remove immediately
       const WORKTREE_GRACE_MS = 120_000; // 2 minutes after terminal state before cleanup
+      const STALE_WORKTREE_MS = 7 * 24 * 60 * 60 * 1000;
       for (const taskId of worktreeIds) {
         const [task] = await db
           .select({
@@ -322,23 +323,27 @@ export async function sweepPods(): Promise<void> {
         // A preserved checkout waits for someone to resume or inspect the task;
         // once it completed or was cancelled nobody will, and keeping it pins the pod.
         const finished = task.state === "completed" || task.state === "cancelled";
-        if (task.worktreeState === "active") continue;
-        if (task.worktreeState === "preserved" && !finished) continue;
-        if (["running", "provisioning", "pr_opened", "needs_attention"].includes(task.state)) {
-          continue;
-        }
-
-        // For failed tasks with retries remaining, keep worktree for same-pod retry
-        if (
-          task.state === "failed" &&
-          task.worktreeState === "dirty" &&
-          task.retryCount < task.maxRetries
-        ) {
-          continue;
-        }
-
-        // Terminal state or failed with no retries — clean up after grace period
         const age = task.updatedAt ? Date.now() - new Date(task.updatedAt).getTime() : 0;
+        const abandoned =
+          !["queued", "provisioning", "running"].includes(task.state) && age > STALE_WORKTREE_MS;
+        if (!abandoned) {
+          if (task.worktreeState === "active") continue;
+          if (task.worktreeState === "preserved" && !finished) continue;
+          if (["running", "provisioning", "pr_opened", "needs_attention"].includes(task.state)) {
+            continue;
+          }
+
+          // For failed tasks with retries remaining, keep worktree for same-pod retry
+          if (
+            task.state === "failed" &&
+            task.worktreeState === "dirty" &&
+            task.retryCount < task.maxRetries
+          ) {
+            continue;
+          }
+        }
+
+        // Terminal state, failed with no retries, or untouched for a week — clean up after grace period
         if (age > WORKTREE_GRACE_MS) {
           try {
             const cleanSession = await rt.exec(
