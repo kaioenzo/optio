@@ -776,6 +776,65 @@ describe("repo-cleanup-worker", () => {
       expect(mockRtExec).toHaveBeenCalledTimes(1);
     });
 
+    it.each([
+      ["needs_attention", "preserved"],
+      ["pr_opened", "active"],
+      ["completed", "active"],
+      ["failed", "dirty"],
+    ])(
+      "removes a %s task's %s worktree untouched for over a week",
+      async (state, worktreeState) => {
+        const pod = makePod({ state: "ready" });
+        mockListRepoPods.mockResolvedValue([pod]);
+        selectResults = [
+          [
+            {
+              state,
+              updatedAt: new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString(),
+              worktreeState,
+              retryCount: 0,
+              maxRetries: 3,
+            },
+          ],
+          [],
+          [],
+        ];
+        mockRtStatus.mockResolvedValue({ state: "running" });
+        mockRtExec
+          .mockResolvedValueOnce(makeExecSession("task-1\n"))
+          .mockResolvedValueOnce(makeExecSession(""));
+
+        await processorFn();
+
+        expect(mockRtExec).toHaveBeenCalledTimes(2);
+        expect(mockRtExec.mock.calls[1][1][2]).toContain("rm -rf /workspace/tasks/task-1");
+      },
+    );
+
+    it("keeps a running task's worktree however old", async () => {
+      const pod = makePod({ state: "ready" });
+      mockListRepoPods.mockResolvedValue([pod]);
+      selectResults = [
+        [
+          {
+            state: "running",
+            updatedAt: new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString(),
+            worktreeState: "active",
+            retryCount: 0,
+            maxRetries: 3,
+          },
+        ],
+        [],
+        [],
+      ];
+      mockRtStatus.mockResolvedValue({ state: "running" });
+      mockRtExec.mockResolvedValueOnce(makeExecSession("task-1\n"));
+
+      await processorFn();
+
+      expect(mockRtExec).toHaveBeenCalledTimes(1);
+    });
+
     it("preserves worktrees for needs_attention tasks", async () => {
       const pod = makePod({ state: "ready" });
       mockListRepoPods.mockResolvedValue([pod]);
