@@ -26,7 +26,11 @@ import {
   featureFilter,
   type DeploymentFeatures,
 } from "@optio/shared";
-import { defaultTicketSource, type TriggerConfig } from "@/components/trigger-selector";
+import {
+  defaultTicketSource,
+  triggerConfigFor,
+  type TriggerConfig,
+} from "@/components/trigger-selector";
 import type { AgentOptionsValues } from "@/components/agent-options-picker";
 import { CLUSTER_RUN_LOCATION, type RunLocationValue } from "@/components/run-location-picker";
 import {
@@ -48,7 +52,7 @@ import {
  *
  *   WHEN   what starts it: now, a schedule, a webhook, a ticket, or a GitHub /
  *          GitLab / Slack / Linear / Jira / Pylon / PagerDuty / Sentry /
- *          Alertmanager / Datadog event — every When works with every Where
+ *          Alertmanager / Datadog / Jenkins event — every When works with every Where
  *   WHERE  an Optio pod (with one of your repos, or none) or your own machine
  *          (in the directory as it is, or on a new branch that becomes a PR)
  *   WHO    a terminal with no agent, or an agent runtime and its parameters
@@ -77,13 +81,28 @@ export type EventTriggerType =
   | "pylon"
   | "sentry"
   | "alertmanager"
-  | "datadog";
+  | "datadog"
+  | "jenkins";
 export type WhenType = TriggerConfig["type"] | EventTriggerType;
 
 export interface EventTrigger {
   type: EventTriggerType;
   config: Record<string, unknown>;
 }
+
+export const DEFAULT_EVENT_CONFIG: Record<EventTriggerType, Record<string, unknown>> = {
+  github: { events: ["review_requested", "mentioned"], login: "" },
+  gitlab: { events: ["review_requested", "mentioned"], username: "" },
+  slack: { channelId: "", mentionOnly: false },
+  linear: { events: ["assigned", "mentioned"], user: "" },
+  jira: { events: ["assigned", "mentioned"], user: "" },
+  pylon: { events: [] },
+  pagerduty: { events: ["incident.triggered"] },
+  sentry: { events: ["issue_created"] },
+  alertmanager: { events: ["firing"] },
+  datadog: { events: ["triggered"] },
+  jenkins: { events: ["failed"] },
+};
 
 /** GitHub / GitLab / Linear / Jira event kinds that are "about you" and need an identity to match. */
 export const PERSONAL_EVENT_KINDS: Record<EventTriggerType, readonly string[]> = {
@@ -97,6 +116,7 @@ export const PERSONAL_EVENT_KINDS: Record<EventTriggerType, readonly string[]> =
   sentry: [],
   alertmanager: [],
   datadog: [],
+  jenkins: [],
 };
 
 /** The config key naming whom personal kinds are about: a GitHub login, a GitLab username, a Linear / Jira user. */
@@ -157,9 +177,15 @@ export interface WorkDraft {
   then: Then;
   /**
    * "Works until merged" only: merge the PR once it's green and approved
-   * (vs. keep it green and leave the merge to you).
+   * (vs. keep it green and leave the merge to you). With the deployment's
+   * merge confirmation on (Settings → Access, `withMergeConfirmation`), it
+   * stays off until a person ticks it and accepts the confirmation dialog.
    */
   mergeWhenReady: boolean;
+  /** The "Merge automatically?" dialog was accepted in this edit (sent as `autoMergeConfirmed`). */
+  autoMergeConfirmed?: boolean;
+  /** When the saved work's automatic merging was confirmed (an edit keeps it). */
+  autoMergeConfirmedAt?: string | null;
   agent: {
     slug: string;
     podLifecycle: "sticky" | "always-on" | "on-demand";
@@ -543,6 +569,22 @@ export const TRIGGER_PARAMS: Record<WhenType, string[]> = {
     "date",
     "payload",
   ],
+  jenkins: [
+    "event",
+    "job",
+    "jobName",
+    "number",
+    "url",
+    "status",
+    "branch",
+    "commit",
+    "repoUrl",
+    "changeId",
+    "durationMs",
+    "parameters",
+    "log",
+    "payload",
+  ],
 };
 
 // ── Derived facts ────────────────────────────────────────────────────────────
@@ -577,6 +619,7 @@ const EVENT_WHENS: ReadonlySet<string> = new Set<EventTriggerType>([
   "sentry",
   "alertmanager",
   "datadog",
+  "jenkins",
 ]);
 export const isEventWhen = (w: WhenType): w is EventTriggerType => EVENT_WHENS.has(w);
 export const isTriggered = (d: WorkDraft) => d.when !== "manual";
@@ -596,6 +639,7 @@ export const WHEN_TYPES: WhenType[] = [
   "sentry",
   "alertmanager",
   "datadog",
+  "jenkins",
 ];
 
 /** The offered When answers, in the form's display order. */
@@ -603,33 +647,56 @@ export function whenTypesFor(features: DeploymentFeatures): WhenType[] {
   return featureFilter("triggers", WHEN_TYPES, features);
 }
 
-/** Move a fresh or example draft onto the options this deployment offers. */
+/** Examples that can actually do what their labels promise on this deployment. */
+export function presetsFor(features: DeploymentFeatures): Preset[] {
+  return PRESETS.filter((preset) => {
+    const d = preset.apply(EMPTY_DRAFT);
+    return (
+      featureAllows("triggers", d.when, features) &&
+      (d.runtime === TERMINAL ||
+        runtimeOptions(d).some((r) => !r.disabled && featureAllows("runtimes", r.value, features)))
+    );
+  });
+}
+
+/** Keep the offered When and the configuration sent to the API in sync. */
 export function draftForFeatures(d: WorkDraft, features: DeploymentFeatures): WorkDraft {
-  let next = d;
-  if (d.runtime !== TERMINAL && !featureAllows("runtimes", d.runtime, features)) {
-    next = { ...next, runtime: features.runtimes[0] ?? TERMINAL, agentOptions: {} };
+  const when = featureAllows("triggers", d.when, features)
+    ? d.when
+    : (whenTypesFor(features)[0] ?? "manual");
+  const type = isEventWhen(when) ? "manual" : when;
+  let trigger = d.trigger.type === type ? d.trigger : triggerConfigFor(type, d.trigger, features);
+  if (
+    trigger.type === "ticket" &&
+    (!trigger.ticketSource || !featureAllows("ticketSources", trigger.ticketSource, features))
+  ) {
+    trigger = { ...trigger, ticketSource: defaultTicketSource(features) };
   }
-  const source = d.trigger.ticketSource;
-  if (d.trigger.type === "ticket" && source && !featureAllows("ticketSources", source, features)) {
-    next = { ...next, trigger: { ...next.trigger, ticketSource: defaultTicketSource(features) } };
-  }
-  if (!featureAllows("triggers", d.event.type, features)) {
-    const type = features.triggers.find((t): t is EventTriggerType => t in PERSONAL_EVENT_KINDS);
-    if (type) {
-      next = {
-        ...next,
-        event: {
-          type,
-          config:
-            type === "gitlab" ? { events: ["review_requested", "mentioned"], username: "" } : {},
-        },
-      };
-    }
-  }
-  if (!featureAllows("triggers", d.when, features)) {
-    next = { ...next, when: whenTypesFor(features)[0] ?? "manual" };
-  }
-  return next;
+  const eventType = isEventWhen(when)
+    ? when
+    : featureAllows("triggers", d.event.type, features)
+      ? d.event.type
+      : whenTypesFor(features).find(isEventWhen);
+  const event =
+    eventType && eventType !== d.event.type
+      ? { type: eventType, config: { ...DEFAULT_EVENT_CONFIG[eventType] } }
+      : d.event;
+  const next =
+    when === d.when && trigger === d.trigger && event === d.event
+      ? d
+      : { ...d, when, trigger, event };
+  return normalize(next, features);
+}
+
+/** A changed feature list or a machine with no enabled agent must never submit a hidden choice. */
+export function draftAvailable(d: WorkDraft, features: DeploymentFeatures): boolean {
+  return (
+    featureAllows("triggers", d.when, features) &&
+    (isEventWhen(d.when) ? d.event.type === d.when : d.trigger.type === d.when) &&
+    (d.when !== "ticket" ||
+      featureAllows("ticketSources", d.trigger.ticketSource ?? "", features)) &&
+    runtimeOptions(d, features).some((r) => r.value === d.runtime && !r.disabled)
+  );
 }
 
 export interface Choice<T> {
@@ -649,7 +716,7 @@ export function whereOptions(_d: WorkDraft): Choice<"cluster" | "local">[] {
  * that runs and exits (a Job, in a pod or on your machine) — whatever starts
  * it — so it is offered wherever one of those fits.
  */
-export function runtimeOptions(d: WorkDraft): Choice<string>[] {
+export function runtimeOptions(d: WorkDraft, features?: DeploymentFeatures): Choice<string>[] {
   const local = isLocal(d);
   const terminalFits = thenOptions({ ...d, runtime: TERMINAL }).some((t) => !t.disabled);
   const terminal: Choice<string> = {
@@ -661,7 +728,9 @@ export function runtimeOptions(d: WorkDraft): Choice<string>[] {
             "In a repo pod a trigger starts an agent — pick No repo to run a command instead.",
         }),
   };
-  const agents: Choice<string>[] = RUNTIMES.map((r) => ({
+  const agents: Choice<string>[] = RUNTIMES.filter(
+    (r) => !features || featureAllows("runtimes", r.value, features),
+  ).map((r) => ({
     value: r.value,
     ...(local && toLocalAgentKind(r.value) === null ? { disabled: "runs in pods only" } : {}),
   }));
@@ -735,7 +804,7 @@ const firstEnabled = <T>(choices: Choice<T>[], current: T): T =>
  * Snap a draft back into the space its upstream answers allow, after any
  * change. Upstream wins: When over Where over Who over Then.
  */
-export function normalize(d: WorkDraft): WorkDraft {
+export function normalize(d: WorkDraft, features?: DeploymentFeatures): WorkDraft {
   let next = d;
   const where = firstEnabled(whereOptions(next), next.location.runTarget);
   if (where !== next.location.runTarget) {
@@ -750,13 +819,11 @@ export function normalize(d: WorkDraft): WorkDraft {
   }
   // A runtime that can't run here falls back to the first agent that can —
   // never silently to a bare terminal, which is a different kind of work.
-  const runtimes = runtimeOptions(next);
+  const runtimes = runtimeOptions(next, features);
+  const agents = runtimes.filter((r) => r.value !== TERMINAL);
   const runtime = runtimes.some((r) => r.value === next.runtime && !r.disabled)
     ? next.runtime
-    : firstEnabled(
-        runtimes.filter((r) => r.value !== TERMINAL),
-        next.runtime,
-      );
+    : (agents.find((r) => !r.disabled)?.value ?? agents[0]?.value ?? next.runtime);
   if (runtime !== next.runtime) next = { ...next, runtime, agentOptions: {} };
   const then = firstEnabled(thenOptions(next), next.then);
   if (then !== next.then) next = { ...next, then };
@@ -831,6 +898,19 @@ export function prSettingsApply(d: WorkDraft): boolean {
 export interface RepoPrSettings extends SharedRepoPrSettings {
   autoResume?: boolean | null;
   autoMerge?: boolean | null;
+  /** When someone confirmed the repo's automatic merging (read while the confirmation is on). */
+  autoMergeConfirmedAt?: string | null;
+}
+
+/**
+ * The draft under the deployment's merge confirmation (Settings → Access,
+ * docs/merge-confirmation.md): when `required`, "Merge it for me" is on only
+ * once a person confirmed it, in this edit (the dialog) or when the saved
+ * work was confirmed before. Otherwise the draft is left as it is.
+ */
+export function withMergeConfirmation(d: WorkDraft, required: boolean): WorkDraft {
+  if (!required || !d.mergeWhenReady || d.autoMergeConfirmed || d.autoMergeConfirmedAt) return d;
+  return { ...d, mergeWhenReady: false };
 }
 
 /** The server's cap when a repo sets none (OPTIO_MAX_AUTO_RESUMES' default). */
@@ -848,17 +928,22 @@ export interface FollowThroughStep {
  * rules the reconciler applies (`reconcile-snapshot.ts`, `reconcile-repo.ts`):
  * a task's own follow-through ("Works until merged") and its settings (review,
  * draft PRs, how often it resumes) win over the repo's, and cautious mode
- * (draft PRs) never merges. Null when the work doesn't open a PR.
+ * (draft PRs) never merges, nor, with the deployment's merge confirmation
+ * on, a repo setting nobody confirmed. Null when the work doesn't open a PR.
  */
 export function followThrough(
   d: WorkDraft,
   repo: RepoPrSettings | null | undefined,
+  /** The deployment's merge confirmation is on: a repo's unconfirmed auto-merge merges nothing. */
+  mergeConfirmation = false,
 ): { fromRepo: boolean; steps: FollowThroughStep[] } | null {
   if (!prSettingsApply(d)) return null;
   const own = d.then === "until-merged";
   const s = isLocal(d) ? {} : d.settings;
   const resume = own ? true : !!repo?.autoResume;
-  const merge = own ? d.mergeWhenReady : !!repo?.autoMerge;
+  const merge = own
+    ? d.mergeWhenReady
+    : !!repo?.autoMerge && (!mergeConfirmation || !!repo?.autoMergeConfirmedAt);
   // The work's own settings (Where → Environment) win over the repo's — the
   // reconciler's own rule.
   const pr = effectivePrSettings(s, repo, DEFAULT_MAX_AUTO_RESUMES);
@@ -989,7 +1074,8 @@ function whenPhrase(d: WorkDraft): SentencePart[] {
     case "pylon":
     case "sentry":
     case "alertmanager":
-    case "datadog": {
+    case "datadog":
+    case "jenkins": {
       const source = EVENT_SOURCE_PHRASE[d.when];
       const gaps = eventGaps(d.event);
       if (gaps.length === 0) return [{ text: `Started by ${source},` }];
@@ -1026,6 +1112,7 @@ const EVENT_SOURCE_PHRASE: Record<EventTriggerType, string> = {
   sentry: "Sentry alerts",
   alertmanager: "Alertmanager alerts",
   datadog: "Datadog monitors",
+  jenkins: "Jenkins builds",
 };
 
 /** "a Claude Code", "an OpenAI Codex". */
@@ -1288,6 +1375,10 @@ export function withProvider(d: WorkDraft, p: ModelProvider | null): WorkDraft {
   const field = modelFieldFor(d.runtime);
   const options = { ...d.agentOptions };
   const wasProvider = !!modelProviderIdFrom(options);
+  // Provider model IDs have no advertised reasoning efforts. Persistent
+  // requires explicit model support, including when returning to Default.
+  if (d.runtime === "codex" && (p || wasProvider) && options.copilotEffort === "persistent")
+    delete options.copilotEffort;
   if (!p) {
     delete options[MODEL_PROVIDER_OPTION_KEY];
     // The provider's model id means nothing to the default sign-in.

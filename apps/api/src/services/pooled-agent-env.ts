@@ -1,9 +1,12 @@
 import { getAdapter, OPENCODE_PLACEHOLDER_KEY } from "@optio/agent-adapters";
-import { opencodeProviderSecrets, piProviderSecrets } from "./provider-secrets.js";
+import { opencodeProviderSecrets } from "./opencode-provider-secrets.js";
+import { piProviderSecrets } from "./pi-provider-secrets.js";
 import { agentOptionsEnv } from "./agent-options-env.js";
 import { podProviderRuntime, resolveProviderForWork } from "./model-provider-service.js";
 import {
   credentialRuntime,
+  claudeDefaultAuthMode,
+  codexDefaultAuthMode,
   resolveCredentialForWork,
   type CredentialRuntime,
 } from "./agent-credential-service.js";
@@ -59,7 +62,7 @@ export async function pooledAgentEnv(
       : undefined;
   const codexAuthMode =
     agent.agentRuntime === "codex" && !providerRuntime
-      ? (credential?.codexAuthMode ?? (await mode("CODEX_AUTH_MODE")))
+      ? (credential?.codexAuthMode ?? (await codexDefaultAuthMode(workspaceId, ownerUserId)))
       : undefined;
   const resolvedSecrets = providerRuntime
     ? {}
@@ -73,7 +76,8 @@ export async function pooledAgentEnv(
       );
   const claudeAuthMode = providerRuntime
     ? "bedrock"
-    : (credential?.claudeAuthMode ?? (await mode("CLAUDE_AUTH_MODE")) ?? "api-key");
+    : (credential?.claudeAuthMode ??
+      (await claudeDefaultAuthMode(agent.agentRuntime, workspaceId, ownerUserId)));
 
   const env: Record<string, string> = {
     ...resolvedSecrets,
@@ -83,7 +87,7 @@ export async function pooledAgentEnv(
       : {}),
     OPTIO_PROMPT: prompt,
     OPTIO_AGENT_TYPE: agent.agentRuntime,
-    OPTIO_AUTH_MODE: claudeAuthMode,
+    ...(claudeAuthMode ? { OPTIO_AUTH_MODE: claudeAuthMode } : {}),
     ...(geminiAuthMode ? { OPTIO_GEMINI_AUTH_MODE: geminiAuthMode } : {}),
     ...(codexAuthMode ? { OPTIO_CODEX_AUTH_MODE: codexAuthMode } : {}),
     // `model` is the legacy field.
@@ -96,18 +100,18 @@ export async function pooledAgentEnv(
     env.OPENAI_BASE_URL = env.OPTIO_OPENCODE_BASE_URL;
     env.OPENAI_API_KEY ||= OPENCODE_PLACEHOLDER_KEY;
   }
-  if (agent.agentRuntime !== "pi" && claudeAuthMode === "api-key") {
+  if (claudeAuthMode === "api-key") {
     const apiKey = await secret("ANTHROPIC_API_KEY");
     if (apiKey) env.ANTHROPIC_API_KEY = apiKey;
   }
-  if (agent.agentRuntime !== "pi" && claudeAuthMode === "oauth-token") {
+  if (claudeAuthMode === "oauth-token") {
     const oauthToken = await secret("CLAUDE_CODE_OAUTH_TOKEN");
     if (!oauthToken) {
       throw new Error("OAuth token mode selected but no CLAUDE_CODE_OAUTH_TOKEN secret found");
     }
     env.CLAUDE_CODE_OAUTH_TOKEN = oauthToken;
   }
-  if (agent.agentRuntime !== "pi" && claudeAuthMode === "max-subscription") {
+  if (claudeAuthMode === "max-subscription") {
     const { getClaudeAuthToken } = await import("./auth-service.js");
     const authResult = getClaudeAuthToken();
     if (!authResult.available || !authResult.token) {
@@ -119,7 +123,6 @@ export async function pooledAgentEnv(
   if (credential) {
     Object.assign(env, credential.env);
     if (credential.codexAuthMode) env.OPTIO_CODEX_AUTH_MODE = credential.codexAuthMode;
-    if (credential.codexAppServerUrl) env.OPTIO_CODEX_APP_SERVER_URL = credential.codexAppServerUrl;
   }
   return env;
 }
@@ -140,15 +143,13 @@ export async function pooledProviderSecrets(
   authMode?: string,
 ): Promise<Record<string, string>> {
   if (agent.agentRuntime === "pi") return piProviderSecrets(secret, credential);
-  if (agent.agentRuntime === "opencode") {
-    const baseUrl = agent.agentOptions?.opencodeBaseUrl;
-    return opencodeProviderSecrets(secret, typeof baseUrl === "string" ? baseUrl : null);
+  if (agent.agentRuntime !== "opencode") {
+    // A picked credential supplies its own secret, and Codex's chatgpt mode or
+    // Gemini's Vertex and google-login modes need no key.
+    const missing = adapter
+      .validateSecrets([], credential?.codexAuthMode ?? authMode)
+      .missing.filter((name) => !(credential && name in credential.env));
+    return resolveRequired(missing);
   }
-  // A picked credential supplies its own secret (and Codex's app-server and
-  // chatgpt modes or Gemini's Vertex and google-login modes need no key):
-  // don't require what it provides.
-  const missing = adapter
-    .validateSecrets([], credential?.codexAuthMode ?? authMode)
-    .missing.filter((name) => !(credential && name in credential.env));
-  return resolveRequired(missing);
+  return opencodeProviderSecrets(secret, agent.agentOptions?.opencodeBaseUrl);
 }

@@ -3,8 +3,8 @@ import { Queue, Worker } from "bullmq";
 import { eq, sql } from "drizzle-orm";
 import { db } from "../db/client.js";
 import { tasks, sessionPrs, interactiveSessions, prReviews } from "../db/schema.js";
-import type { GitPlatform, RepoIdentifier } from "@optio/shared";
-import { parsePrUrl, parseIntEnv } from "@optio/shared";
+import type { ChecksSummary, GitPlatform, RepoIdentifier } from "@optio/shared";
+import { parsePrUrl, parseIntEnv, summarizeCheckOutcomes } from "@optio/shared";
 import { getGitPlatformForRepo } from "../services/git-token-service.js";
 import type { GitTokenContext } from "../services/git-token-service.js";
 import { updateSessionPr } from "../services/interactive-session-service.js";
@@ -20,25 +20,18 @@ import { underPollerLease } from "../services/poller-lease.js";
 
 const bullmqOpts = getBullMQOptions();
 
-const SETTLED_PR_STATES = new Set(["closed", "merged"]);
-
-export function isPrWorthWatching(task: { state: string; prState: string | null }): boolean {
-  const prIsSettled = task.prState !== null && SETTLED_PR_STATES.has(task.prState);
-  return !(task.state === "failed" && prIsSettled);
-}
-
-/** Determine overall CI check status from GitHub check runs. */
+/**
+ * Determine overall CI check status from a PR's check runs, read with the
+ * shared `classifyCheckConclusion` (`success`, `neutral` and `skipped` pass;
+ * every other conclusion fails). Pending until every check has completed, so
+ * a resume acts on the whole run's result. `neutral` passing matters here: a
+ * scanner's "findings, not blocking" must not end a run in
+ * ci_failing_needs_attention.
+ */
 export function determineCheckStatus(
   checkRuns: { status: string; conclusion: string | null }[],
-): "none" | "pending" | "passing" | "failing" {
-  if (checkRuns.length === 0) return "none";
-  const allComplete = checkRuns.every((r) => r.status === "completed");
-  const allSuccess = checkRuns.every(
-    (r) => r.conclusion === "success" || r.conclusion === "skipped",
-  );
-  if (!allComplete) return "pending";
-  if (allSuccess) return "passing";
-  return "failing";
+): ChecksSummary {
+  return summarizeCheckOutcomes(checkRuns);
 }
 
 /** Determine a PR's review status from its reviews (GitHub, or GitLab's as getReviews reads them). */
@@ -107,7 +100,7 @@ export function startPrWatcherWorker() {
 }
 
 /** One poll cycle over every watched PR (the tick's body). */
-async function pollPrs(): Promise<void> {
+export async function pollPrs(): Promise<void> {
   const cycleStart = Date.now();
   // Per-cycle cache to avoid redundant token lookups / secret decryption
   const platformCache = new Map<string, { platform: GitPlatform; ri: RepoIdentifier }>();
@@ -115,7 +108,7 @@ async function pollPrs(): Promise<void> {
     repoUrl: string,
     context: GitTokenContext,
   ): Promise<{ platform: GitPlatform; ri: RepoIdentifier } | null> {
-    const key = `${repoUrl}::${context.userId ?? "server"}`;
+    const key = `${repoUrl}::${context.userId ?? "server"}::${context.workspaceId ?? ""}`;
     const cached = platformCache.get(key);
     if (cached) return cached;
     try {
@@ -129,21 +122,21 @@ async function pollPrs(): Promise<void> {
 
   // --- Task PR watching ---
   // Find all tasks with open PRs. Watch pr_opened tasks + failed tasks
-  // that have a PR (CI may recover, auto-merge may become possible).
+  // whose PR is still open (a merged / closed one never changes again) (CI may recover, auto-merge may become possible).
   // Only watch coding tasks, NOT review subtasks (avoid recursive reviews).
   //
-  // The watcher's only job is to refresh the PR fields on the row and
-  // wake the reconciler — every transition / side-effect (auto-merge,
+  // The watcher's only job is to refresh the PR's state and review on the
+  // row and wake the reconciler — every transition / side-effect (auto-merge,
   // review launch, resume, completion) is decided in reconcile-repo.ts
   // and applied by reconcile-executor.ts.
   const openPrTasks = await db
     .select()
     .from(tasks)
     .where(
-      sql`${tasks.state} IN ('pr_opened', 'failed') AND ${tasks.prUrl} IS NOT NULL AND (${tasks.taskType} = 'coding' OR ${tasks.taskType} IS NULL)`,
+      sql`(${tasks.state} = 'pr_opened' OR (${tasks.state} = 'failed' AND (${tasks.prState} IS NULL OR ${tasks.prState} = 'open'))) AND ${tasks.prUrl} IS NOT NULL AND (${tasks.taskType} = 'coding' OR ${tasks.taskType} IS NULL)`,
     );
 
-  for (const task of openPrTasks.filter(isPrWorthWatching)) {
+  for (const task of openPrTasks) {
     if (!task.prUrl) continue;
 
     try {
@@ -153,6 +146,7 @@ async function pollPrs(): Promise<void> {
 
       const platformResult = await getCachedPlatform(task.repoUrl, {
         userId: task.createdBy ?? undefined,
+        workspaceId: task.workspaceId ?? null,
       });
       if (!platformResult) continue;
       const { platform, ri } = platformResult;
@@ -160,9 +154,7 @@ async function pollPrs(): Promise<void> {
       const prData = await platform.getPullRequest(ri, prNumber).catch(() => null);
       if (!prData) continue;
 
-      const checkRuns = await platform.getCIChecks(ri, prData.headSha).catch(() => []);
       const reviewsData = await readPrReviews(platform, ri, prNumber, prData);
-      const checksStatus = determineCheckStatus(checkRuns);
       const reviewResult = determineReviewStatus(reviewsData);
       const reviewStatus = reviewResult.status;
       let reviewComments = reviewResult.comments;
@@ -180,19 +172,14 @@ async function pollPrs(): Promise<void> {
         } catch {}
       }
 
-      // Conflicts override the raw checks status — once we've recorded
-      // conflicts, keep that label until mergeable flips back.
-      const effectiveChecksStatus =
-        task.prChecksStatus === "conflicts" && prData.mergeable === false
-          ? "conflicts"
-          : checksStatus;
-
-      // Write all PR fields in one update. The reconciler reads these
-      // from the snapshot to decide the next action.
+      // The checks status is not written here: the reconciler reads the
+      // PR's checks itself and compares them with the row's to see that CI
+      // *just* failed or passed (reconcile-repo.ts), then writes the new
+      // status. Writing it here first made every change look like old news
+      // to it, and a PR whose CI failed was never resumed (#812).
       const updates: Record<string, unknown> = {
         prNumber,
         prState: prData.merged ? "merged" : prData.state,
-        prChecksStatus: effectiveChecksStatus,
         prReviewStatus: reviewStatus,
         updatedAt: new Date(),
       };
@@ -217,12 +204,13 @@ async function pollPrs(): Promise<void> {
   // Poll PRs tracked in active sessions to keep CI/review/merge status up to date
   try {
     const activeSessions = await db
-      .select({ id: interactiveSessions.id })
+      .select({ id: interactiveSessions.id, workspaceId: interactiveSessions.workspaceId })
       .from(interactiveSessions)
       .where(eq(interactiveSessions.state, "active"));
 
     if (activeSessions.length > 0) {
       const sessionIds = activeSessions.map((s) => s.id);
+      const sessionWorkspace = new Map(activeSessions.map((s) => [s.id, s.workspaceId]));
       const openSessionPrs = await db
         .select()
         .from(sessionPrs)
@@ -237,7 +225,10 @@ async function pollPrs(): Promise<void> {
 
           // Infer repo URL from PR URL for platform resolution
           const sprRepoUrl = `https://${sprParsed.host}/${sprParsed.owner}/${sprParsed.repo}`;
-          const sprResult = await getCachedPlatform(sprRepoUrl, { server: true });
+          const sprResult = await getCachedPlatform(sprRepoUrl, {
+            server: true,
+            workspaceId: sessionWorkspace.get(spr.sessionId) ?? null,
+          });
           if (!sprResult) continue;
           const { platform: sprPlatform, ri: sprRi } = sprResult;
 
@@ -283,7 +274,10 @@ async function pollPrs(): Promise<void> {
         if (!draftParsed) continue;
 
         const draftRepoUrl = `https://${draftParsed.host}/${draftParsed.owner}/${draftParsed.repo}`;
-        const draftResult = await getCachedPlatform(draftRepoUrl, { server: true });
+        const draftResult = await getCachedPlatform(draftRepoUrl, {
+          server: true,
+          workspaceId: review.workspaceId ?? null,
+        });
         if (!draftResult) continue;
         const { platform: draftPlatform, ri: draftRi } = draftResult;
 

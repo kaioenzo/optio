@@ -20,11 +20,13 @@ const mockCompleteSignIn = vi.fn(async (..._args: unknown[]) => ({
 }));
 
 vi.mock("../services/session-service.js", () => ({
+  findAccountByIdentity: vi.fn().mockResolvedValue({ id: "user-1", disabledAt: null }),
   validateSession: (...args: unknown[]) => mockValidateSession(...args),
   createSession: (...args: unknown[]) => mockCreateSession(...args),
   linkAccountsByEmailEnabled: () => false,
   revokeSession: (...args: unknown[]) => mockRevokeSession(...args),
   createWsToken: (...args: unknown[]) => mockCreateWsToken(...args),
+  loginSessionId: () => "login-1",
 }));
 
 const mockGetClaudeAuthToken = vi.fn<() => { available: boolean; token?: string; error?: string }>(
@@ -46,6 +48,8 @@ vi.mock("../services/auth-service.js", () => ({
 
 let authDisabled = false;
 let deploymentAdmin = false;
+let foundingAdmin = false;
+let designatedAdminExists = true;
 let mockOAuthProvider: any = undefined;
 vi.mock("../services/oauth/index.js", () => ({
   isAuthDisabled: () => authDisabled,
@@ -70,13 +74,19 @@ vi.mock("../services/auth/ldap.js", () => ({
 // Sign-in configuration: no stored provider, no allowed-domain restriction,
 // nobody a deployment admin (covered by sign-in-config.int.test.ts).
 vi.mock("../services/sign-in-config-service.js", () => ({
-  SIGN_IN_PROVIDERS: ["google", "github", "gitlab", "oidc"],
+  SIGN_IN_PROVIDERS: ["google", "github", "gitlab", "oidc", "ldap"],
   completeSignIn: (...args: unknown[]) => mockCompleteSignIn(...args),
   domainDecision: () => mockDomainDecision,
+  accessDecision: () => mockDomainDecision,
   isDeploymentAdmin: async () => deploymentAdmin,
-  hasDeploymentAdmin: async () => true,
-  isFoundingWorkspaceAdmin: async () => false,
+  hasDeploymentAdmin: async () => designatedAdminExists,
+  isFoundingWorkspaceAdmin: async () => foundingAdmin,
   resolveProviderConfig: (provider: string) => mockResolveProviderConfig(provider),
+}));
+
+vi.mock("../services/scim.js", () => ({
+  scimAccountFor: vi.fn(async () => null),
+  scimGroupsForSignIn: vi.fn(async () => []),
 }));
 
 vi.mock("../plugins/auth.js", async (importOriginal) => ({
@@ -135,6 +145,17 @@ vi.mock("../services/local-auth-refresh-service.js", () => ({
 }));
 vi.mock("../services/auth-failure-detector.js", () => ({
   getRecentAuthFailures: async () => ({ claude: false, github: false }),
+}));
+
+// Audit delivery has its own route tests. Keep these requests off the database.
+vi.mock("../services/audit.js", () => ({
+  auditEvent: vi.fn().mockResolvedValue(undefined),
+  auditPersonEvent: vi.fn().mockResolvedValue(undefined),
+  auditSignIn: vi.fn().mockResolvedValue(undefined),
+  auditSignInFailure: vi.fn().mockResolvedValue(undefined),
+}));
+vi.mock("../services/credential-lifetimes.js", () => ({
+  cliKeyExpiry: vi.fn().mockResolvedValue(null),
 }));
 
 const mockCreateApiKey = vi.fn();
@@ -206,6 +227,7 @@ describe("OIDC browser-bound protocol state", () => {
     });
     expect(mockCompleteSignIn).toHaveBeenCalledWith(
       expect.objectContaining({ emailVerified: false, provider: "oidc" }),
+      expect.objectContaining({ provider: "oidc" }),
     );
     expect((await app.inject(request)).headers.location).toContain("invalid_state");
     expect(mockOAuthProvider.exchangeCode).toHaveBeenCalledTimes(1);
@@ -426,6 +448,37 @@ describe("GET /api/auth/me", () => {
     mockOAuthProvider = undefined;
     app = await buildTestApp();
   });
+
+  it.each([
+    ["member", true, true, false, true],
+    ["viewer", true, true, false, false],
+    ["admin", false, true, false, false],
+    ["admin", false, false, true, true],
+    ["admin", false, true, true, false],
+    ["member", false, false, false, false],
+  ] as const)(
+    "reports deployment secret access for %s, designated=%s, claimed=%s, founding=%s",
+    async (workspaceRole, designated, claimed, founding, expected) => {
+      deploymentAdmin = designated;
+      designatedAdminExists = claimed;
+      foundingAdmin = founding;
+      const server = await buildRouteTestApp(authRoutes, {
+        user: { id: "user-1", workspaceRole, workspaceId: "ws-1" },
+      });
+      try {
+        const res = await server.inject({ url: "/api/auth/me" });
+        expect(res.json().user).toMatchObject({
+          deploymentAdmin: designated,
+          canManageDeploymentSecrets: expected,
+        });
+      } finally {
+        deploymentAdmin = false;
+        designatedAdminExists = true;
+        foundingAdmin = false;
+        await server.close();
+      }
+    },
+  );
 
   it("returns dev user when auth is disabled", async () => {
     authDisabled = true;
@@ -1053,7 +1106,7 @@ describe("personal token ownership and WebSocket token creation", () => {
     expect((await app.inject({ url: "/api/auth/ws-token" })).json()).toEqual({
       token: "upgrade-token",
     });
-    expect(mockCreateWsToken).toHaveBeenCalledWith("user-1");
+    expect(mockCreateWsToken).toHaveBeenCalledWith("user-1", "login-1");
     authDisabled = true;
     expect((await app.inject({ url: "/api/auth/ws-token" })).json()).toEqual({
       token: "auth-disabled",
@@ -1297,7 +1350,7 @@ describe("LDAP password login", () => {
           emailVerifiedByProvider: false,
           directoryEmail: true,
         }),
-        { linkByEmail },
+        { linkByEmail, claimAccount: null },
       );
       expect(JSON.parse(redisStore.get(`auth_code:${res.json().code}`)!)).toEqual({
         token: "session-token",
@@ -1380,6 +1433,7 @@ describe("LDAP password login", () => {
     expect([...redisStore.keys()].some((key) => key.startsWith("auth_code:"))).toBe(false);
     expect(mockCompleteSignIn).toHaveBeenCalledWith(
       expect.objectContaining({ emailVerified: false, directoryEmail: true, provider: "ldap" }),
+      { provider: "ldap", groups: [] },
     );
   });
 
@@ -1413,11 +1467,12 @@ describe("LDAP password login", () => {
     expect(mockCreateSession).toHaveBeenCalledWith(
       "ldap",
       expect.objectContaining({ emailVerified: true, emailVerifiedByProvider: true }),
-      { linkByEmail: false },
+      { linkByEmail: false, claimAccount: null },
     );
     expect(joinWorkspacesByEmailDomain).toHaveBeenCalledWith("user-1", "ada@acme.com", true);
     expect(mockCompleteSignIn).toHaveBeenCalledWith(
       expect.objectContaining({ emailVerified: true, directoryEmail: false }),
+      { provider: "ldap", groups: [] },
     );
 
     vi.mocked(joinWorkspacesByEmailDomain).mockClear();

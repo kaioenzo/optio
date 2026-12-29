@@ -170,27 +170,6 @@ describe("buildAgentCommand", () => {
       expect(cmds.some((c) => c.includes("--app-server"))).toBe(false);
     });
 
-    it("includes --app-server flag with URL in app-server mode", () => {
-      const env = {
-        OPTIO_PROMPT: "Build feature",
-        OPTIO_CODEX_AUTH_MODE: "app-server",
-        OPTIO_CODEX_APP_SERVER_URL: "ws://localhost:3900/v1/connect",
-      };
-      const cmds = buildAgentCommand("codex", env);
-      expect(cmds.some((c) => c.includes("--app-server"))).toBe(true);
-      expect(cmds.some((c) => c.includes("ws://localhost:3900/v1/connect"))).toBe(true);
-    });
-
-    it("includes app-server label in echo when in app-server mode", () => {
-      const env = {
-        OPTIO_PROMPT: "Build feature",
-        OPTIO_CODEX_AUTH_MODE: "app-server",
-        OPTIO_CODEX_APP_SERVER_URL: "ws://localhost:3900/v1/connect",
-      };
-      const cmds = buildAgentCommand("codex", env);
-      expect(cmds.some((c) => c.includes("(app-server)"))).toBe(true);
-    });
-
     it("links the pod's ChatGPT sign-in before codex exec", () => {
       const cmds = buildAgentCommand("codex", {
         OPTIO_PROMPT: "Build feature",
@@ -202,10 +181,12 @@ describe("buildAgentCommand", () => {
       expect(cmds.some((c) => c.includes("--app-server"))).toBe(false);
     });
 
-    it("does not include --app-server flag when auth mode is app-server but URL is missing", () => {
+    it("refuses a legacy app-server environment with or without an endpoint", () => {
       const env = { OPTIO_PROMPT: "Build feature", OPTIO_CODEX_AUTH_MODE: "app-server" };
-      const cmds = buildAgentCommand("codex", env);
-      expect(cmds.some((c) => c.includes("--app-server"))).toBe(false);
+      expect(() => buildAgentCommand("codex", env)).toThrow(/app-server.*OPENAI_API_KEY/);
+      expect(() =>
+        buildAgentCommand("codex", { ...env, OPTIO_CODEX_APP_SERVER_URL: "ws://example.invalid" }),
+      ).toThrow(/app-server.*OPENAI_API_KEY/);
     });
   });
 
@@ -398,6 +379,42 @@ describe("hostile prompt/argument shell-quoting regression", () => {
       const received = argv[argv.indexOf(HOSTILE)];
       expect(received).toContain("`echo should-not-run`");
       expect(received).not.toContain("/tmp/optio-fake-home");
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("hands Codex the stored OpenAI key as CODEX_API_KEY, which is what `codex exec` reads (#862)", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "optio-codex-key-"));
+    try {
+      const keyFile = path.join(tmp, "key");
+      fs.writeFileSync(
+        path.join(tmp, "codex"),
+        '#!/usr/bin/env bash\nprintf \'%s\' "${CODEX_API_KEY-unset}" > "$OPTIO_TEST_KEY_FILE"\n',
+        { mode: 0o755 },
+      );
+      const seen = (extra: Record<string, string>) => {
+        // The adapter's env for an API-key run, plus the resolved secret.
+        const env = { OPTIO_PROMPT: "hi", ...extra };
+        const result = runGeneratedCommand(
+          ["set -e", ...buildAgentCommand("codex", env)],
+          { PATH: `${tmp}:${process.env.PATH}`, OPTIO_TEST_KEY_FILE: keyFile, ...env },
+          "",
+        );
+        expect(result.status).toBe(0);
+        return fs.readFileSync(keyFile, "utf8");
+      };
+      expect(seen({ OPTIO_CODEX_AUTH_MODE: "api-key", OPENAI_API_KEY: "sk-stored" })).toBe(
+        "sk-stored",
+      );
+      expect(
+        seen({
+          OPTIO_CODEX_AUTH_MODE: "api-key",
+          OPENAI_API_KEY: "sk-stored",
+          CODEX_API_KEY: "sk-own",
+        }),
+      ).toBe("sk-own");
+      expect(seen({ OPTIO_CODEX_AUTH_MODE: "bedrock", OPENAI_API_KEY: "sk-stored" })).toBe("unset");
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

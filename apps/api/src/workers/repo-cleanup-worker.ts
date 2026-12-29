@@ -6,6 +6,7 @@ import { agentPods, podHealthEvents, prReviewRuns, tasks, repos } from "../db/sc
 import { deletePod } from "../services/agent-pod-pool.js";
 import {
   cleanupIdleRepoPods,
+  claimWorktreeRemoval,
   updateWorktreeState,
   reconcileActiveTaskCounts,
   listRepoPods,
@@ -36,19 +37,21 @@ import { scheduleRepeat } from "../services/repeat-jobs.js";
 import { underPollerLease } from "../services/poller-lease.js";
 import { removeRunHome } from "../utils/harness-config.js";
 import { sweepFinishedRunHomes } from "../services/run-home-sweep-service.js";
+import { preservedWorktreeExpired } from "../services/preserved-worktree-retention.js";
 
 const bullmqOpts = getBullMQOptions();
 
 export const repoCleanupQueue = new Queue("repo-cleanup", { ...bullmqOpts });
 
+/** Record a pod health event in the pod's workspace (null: deployment admins only). */
 async function recordHealthEvent(
-  repoPodId: string,
-  repoUrl: string,
+  pod: { id: string; repoUrl: string; podName: string | null; workspaceId: string | null },
   eventType: string,
-  podName: string | null,
   message: string,
 ) {
+  const { id: repoPodId, repoUrl, podName, workspaceId } = pod;
   await db.insert(podHealthEvents).values({
+    workspaceId,
     repoPodId,
     repoUrl,
     eventType,
@@ -108,7 +111,7 @@ export async function sweepPods(): Promise<void> {
     // Skip pods without a K8s name. For bare pods, also skip "provisioning"
     // (still being created). For StatefulSet pods, "provisioning" means
     // recovering from a crash — we need to check if they've come back.
-    if (!pod.podName) continue;
+    if (!pod.podName || pod.state === "terminating") continue;
     if (pod.state === "provisioning" && pod.managedBy !== "statefulset") continue;
 
     try {
@@ -124,7 +127,7 @@ export async function sweepPods(): Promise<void> {
           ? `Pod OOM killed: ${status.reason}`
           : `Pod ${status.state}: ${status.reason ?? "unknown reason"}`;
 
-        await recordHealthEvent(pod.id, pod.repoUrl, eventType, pod.podName, message);
+        await recordHealthEvent(pod, eventType, message);
 
         // Mark worktrees dirty for tasks on this pod and wake the
         // reconciler — it observes pod.phase=error from the snapshot and
@@ -155,7 +158,7 @@ export async function sweepPods(): Promise<void> {
               errorMessage: message,
               updatedAt: new Date(),
             })
-            .where(eq(agentPods.id, pod.id));
+            .where(sql`${agentPods.id} = ${pod.id} AND ${agentPods.state} <> 'terminating'`);
 
           logger.warn(
             { repoUrl: pod.repoUrl, podName: pod.podName, eventType },
@@ -170,20 +173,14 @@ export async function sweepPods(): Promise<void> {
               errorMessage: message,
               updatedAt: new Date(),
             })
-            .where(eq(agentPods.id, pod.id));
+            .where(sql`${agentPods.id} = ${pod.id} AND ${agentPods.state} <> 'terminating'`);
 
           try {
             await deleteNetworkPolicy(pod.podName).catch(() => {});
             await rt.destroy({ id: pod.podId ?? pod.podName, name: pod.podName });
           } catch {}
           await deletePod(pod.id);
-          await recordHealthEvent(
-            pod.id,
-            pod.repoUrl,
-            "restarted",
-            pod.podName,
-            "Pod record cleared for auto-recreation",
-          );
+          await recordHealthEvent(pod, "restarted", "Pod record cleared for auto-recreation");
 
           logger.warn(
             { repoUrl: pod.repoUrl, podName: pod.podName, eventType },
@@ -198,8 +195,8 @@ export async function sweepPods(): Promise<void> {
         await db
           .update(agentPods)
           .set({ state: "ready", errorMessage: null, updatedAt: new Date() })
-          .where(eq(agentPods.id, pod.id));
-        await recordHealthEvent(pod.id, pod.repoUrl, "healthy", pod.podName, "Pod recovered");
+          .where(sql`${agentPods.id} = ${pod.id} AND ${agentPods.state} <> 'terminating'`);
+        await recordHealthEvent(pod, "healthy", "Pod recovered");
       }
     } catch (err) {
       if (!isPodNotFound(err)) {
@@ -216,20 +213,14 @@ export async function sweepPods(): Promise<void> {
             errorMessage: `Pod not found, may be restarting: ${describeError(err)}`,
             updatedAt: new Date(),
           })
-          .where(eq(agentPods.id, pod.id));
+          .where(sql`${agentPods.id} = ${pod.id} AND ${agentPods.state} <> 'terminating'`);
       } else {
         // Bare pod not found — clean up the record
         if (pod.podName) {
           await deleteNetworkPolicy(pod.podName).catch(() => {});
         }
         await deletePod(pod.id);
-        await recordHealthEvent(
-          pod.id,
-          pod.repoUrl,
-          "crashed",
-          pod.podName,
-          `Pod not found in cluster: ${describeError(err)}`,
-        );
+        await recordHealthEvent(pod, "crashed", `Pod not found in cluster: ${describeError(err)}`);
       }
     }
   }
@@ -256,7 +247,12 @@ export async function sweepPods(): Promise<void> {
       if (worktreeIds.length === 0) continue;
 
       // State-aware worktree cleanup:
-      // - "active" worktrees, and "preserved" ones of unfinished tasks: leave alone
+      // - "active" / "preserved" worktrees: leave alone, except a completed
+      //   task's preserved one (its PR merged; nothing can resume in it) and,
+      //   with OPTIO_PRESERVED_WORKTREE_RETENTION_MS set, a cancelled or failed
+      //   task's preserved one untouched for longer than that; a cancelled task's
+      //   preserved one goes like a completed task's
+      // - any worktree of a task that is not in flight, untouched for a week: remove
       // - "dirty" worktrees for failed tasks WITH retries remaining: leave for same-pod retry
       // - "dirty" worktrees for failed tasks WITHOUT retries: remove after grace period
       // - completed/cancelled tasks: remove after grace period
@@ -270,6 +266,7 @@ export async function sweepPods(): Promise<void> {
             state: tasks.state,
             updatedAt: tasks.updatedAt,
             worktreeState: tasks.worktreeState,
+            recoveryRequired: tasks.recoveryRequired,
             retryCount: tasks.retryCount,
             maxRetries: tasks.maxRetries,
           })
@@ -309,10 +306,8 @@ export async function sweepPods(): Promise<void> {
             }
             cleanSession.close();
             await recordHealthEvent(
-              pod.id,
-              pod.repoUrl,
+              pod,
               "orphan_cleaned",
-              pod.podName,
               `Cleaned orphan worktree for task ${taskId}`,
             );
           } catch {}
@@ -328,7 +323,9 @@ export async function sweepPods(): Promise<void> {
           !["queued", "provisioning", "running"].includes(task.state) && age > STALE_WORKTREE_MS;
         if (!abandoned) {
           if (task.worktreeState === "active") continue;
-          if (task.worktreeState === "preserved" && !finished) continue;
+          if (task.worktreeState === "preserved" && !finished && !preservedWorktreeExpired(task)) {
+            continue;
+          }
           if (["running", "provisioning", "pr_opened", "needs_attention"].includes(task.state)) {
             continue;
           }
@@ -346,6 +343,11 @@ export async function sweepPods(): Promise<void> {
         // Terminal state, failed with no retries, or untouched for a week — clean up after grace period
         if (age > WORKTREE_GRACE_MS) {
           try {
+            // The row was read a moment ago. Claim the removal against what
+            // was read, before deleting anything: a retry or resume that
+            // landed since keeps its worktree, and its state is not
+            // overwritten with `removed`.
+            if (!(await claimWorktreeRemoval(taskId, task))) continue;
             const cleanSession = await rt.exec(
               { id: pod.podId ?? pod.podName, name: pod.podName },
               [
@@ -359,12 +361,9 @@ export async function sweepPods(): Promise<void> {
             }
             cleanSession.close();
 
-            await updateWorktreeState(taskId, "removed");
             await recordHealthEvent(
-              pod.id,
-              pod.repoUrl,
+              pod,
               "orphan_cleaned",
-              pod.podName,
               `Cleaned worktree for task ${taskId} (state: ${task.state})`,
             );
           } catch {}

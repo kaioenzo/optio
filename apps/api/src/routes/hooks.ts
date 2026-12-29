@@ -1,7 +1,6 @@
 import { receiverFor } from "../services/feature-guard.js";
 import type { FastifyInstance } from "fastify";
 import type { ZodTypeProvider } from "fastify-type-provider-zod";
-import { timingSafeEqual, createHmac } from "node:crypto";
 import { z } from "zod";
 import type { SelfSecretTriggerType } from "@optio/shared";
 import { getTrigger, getWebhookTriggerByPath } from "../services/trigger-service.js";
@@ -15,10 +14,20 @@ import {
   firingFor,
   normalizeAlertmanagerEvent,
   normalizeDatadogEvent,
+  normalizeJenkinsEvent,
   normalizePylonEvent,
+  jenkinsDeliveryKey,
   type EventOf,
 } from "../services/event-trigger-service.js";
-import { presentedSecret, verifySharedSecret } from "../utils/webhook-signature.js";
+import {
+  captureRawBody,
+  hmacHex,
+  presentedSecret,
+  rawBodyOf,
+  safeEqualHex,
+  verifyTriggerSecret,
+  TriggerSecretBusyError,
+} from "../utils/webhook-signature.js";
 import { logger } from "../logger.js";
 import { ErrorResponseSchema } from "../schemas/common.js";
 
@@ -69,6 +78,12 @@ const SELF_SECRET_RECEIVERS: Record<
     operationId: string;
     description: string;
     normalize: (body: unknown) => EventOf<SelfSecretTriggerType> | null;
+    /**
+     * The delivery's identity when the payload carries one, so a sender
+     * that reports one happening twice (or retries) starts one thing.
+     * An `Idempotency-Key` header wins.
+     */
+    deliveryKeyOf?: (event: EventOf<SelfSecretTriggerType>) => string | null;
   }
 > = {
   pylon: {
@@ -114,6 +129,23 @@ const SELF_SECRET_RECEIVERS: Record<
       "monitor's query reach the trigger's filters and prompt params. Rate " +
       "limited to 60/minute.",
     normalize: normalizeDatadogEvent,
+  },
+  jenkins: {
+    name: "Jenkins",
+    operationId: "triggerJenkinsWebhook",
+    description:
+      "Where Jenkins reports a build for one Optio trigger: the Notification " +
+      "plugin (JSON format) or a Jenkinsfile `post` step (docs/jenkins.md). " +
+      "Jenkins doesn't sign, so the delivery carries the trigger's shared " +
+      "secret — returned once when the trigger is created — as `X-Optio-Secret`, " +
+      "`Authorization: Bearer <secret>`, or the password of HTTP basic auth. The " +
+      "build's result (started / succeeded / failed / unstable / aborted / " +
+      "not built), job and branch are matched against the trigger's filters, " +
+      "and its job, number, URL, branch, commit, parameters and any log lines " +
+      "sent become prompt params. One build result starts one run, whichever " +
+      "phases the plugin reports. Rate limited to 60/minute.",
+    normalize: normalizeJenkinsEvent,
+    deliveryKeyOf: (event) => jenkinsDeliveryKey(event as EventOf<"jenkins">),
   },
 };
 
@@ -164,18 +196,13 @@ function applyParamMapping(
   return params;
 }
 
-function verifyHmac(payload: string, secret: string, signature: string): boolean {
-  const expected = createHmac("sha256", secret).update(payload).digest("hex");
-  if (expected.length !== signature.length) return false;
-  return timingSafeEqual(Buffer.from(expected), Buffer.from(signature));
-}
-
 export async function hookRoutes(rawApp: FastifyInstance) {
   const app = rawApp.withTypeProvider<ZodTypeProvider>();
 
   receiverFor(app, "webhook").post(
     "/api/hooks/:webhookPath",
     {
+      preParsing: captureRawBody,
       config: {
         rateLimit: {
           max: 60,
@@ -188,7 +215,8 @@ export async function hookRoutes(rawApp: FastifyInstance) {
         description:
           "Public webhook ingress for workflow triggers. Each configured " +
           "webhook trigger has a unique `webhookPath` the upstream caller " +
-          "posts to. If the trigger has a secret configured, the request " +
+          "posts to. Deployments can block triggers without a signing key. " +
+          "If the trigger has a secret configured, the request " +
           "must include an `X-Optio-Signature` header with an HMAC-SHA256 " +
           "digest of the raw request body. The body is passed through the " +
           "trigger's `paramMapping` to build workflow params, then a " +
@@ -207,17 +235,22 @@ export async function hookRoutes(rawApp: FastifyInstance) {
     async (req, reply) => {
       const { webhookPath } = req.params;
 
-      const trigger = await getWebhookTriggerByPath(webhookPath);
-      if (!trigger || !trigger.enabled) {
+      const match = await getWebhookTriggerByPath(webhookPath);
+      if (!match?.trigger.enabled) {
         return reply.status(404).send({ error: "Webhook trigger not found" });
       }
 
-      const config = trigger.config;
-      const secret = config?.secret as string | undefined;
-
-      if (secret) {
-        const rawBody = typeof req.body === "string" ? req.body : JSON.stringify(req.body);
-        const signature = req.headers["x-optio-signature"] as string | undefined;
+      const { trigger, signingKey } = match;
+      // Apply the deployment policy at ingress for every writer, including
+      // legacy triggers and manifests that carry only the webhook path.
+      if (
+        signingKey === null &&
+        process.env.OPTIO_REQUIRE_SIGNED_WEBHOOKS?.trim().toLowerCase() === "true"
+      ) {
+        return reply.status(401).send({ error: "This deployment requires a webhook signing key" });
+      }
+      if (signingKey !== null) {
+        const signature = req.headers["x-optio-signature"];
 
         if (!signature) {
           return reply
@@ -225,7 +258,11 @@ export async function hookRoutes(rawApp: FastifyInstance) {
             .send({ error: "Missing X-Optio-Signature header — signature required" });
         }
 
-        if (!verifyHmac(rawBody, secret, signature)) {
+        if (
+          !signingKey ||
+          typeof signature !== "string" ||
+          !safeEqualHex(hmacHex(signingKey, rawBodyOf(req)), signature)
+        ) {
           return reply.status(401).send({ error: "Invalid signature" });
         }
       }
@@ -289,6 +326,7 @@ export async function hookRoutes(rawApp: FastifyInstance) {
           body: webhookBodySchema,
           response: {
             202: SelfSecretAcceptedResponseSchema,
+            503: ErrorResponseSchema,
             401: ErrorResponseSchema,
             404: ErrorResponseSchema,
           },
@@ -300,7 +338,7 @@ export async function hookRoutes(rawApp: FastifyInstance) {
           return reply.status(404).send({ error: `${receiver.name} trigger not found` });
         }
         const config = trigger.config ?? {};
-        const secret = typeof config.secret === "string" ? config.secret : "";
+        const secret = config.secret;
         if (!secret) {
           logger.error(
             { triggerId: trigger.id, type },
@@ -308,8 +346,16 @@ export async function hookRoutes(rawApp: FastifyInstance) {
           );
           return reply.status(401).send({ error: `${receiver.name} trigger has no secret` });
         }
-        if (!verifySharedSecret(presentedSecret(req.headers), secret)) {
-          return reply.status(401).send({ error: "Invalid or missing X-Optio-Secret" });
+        try {
+          if (!(await verifyTriggerSecret(presentedSecret(req.headers), secret))) {
+            return reply.status(401).send({ error: "Invalid or missing X-Optio-Secret" });
+          }
+        } catch (error) {
+          if (error instanceof TriggerSecretBusyError) {
+            reply.header("Retry-After", "2");
+            return reply.status(503).send({ error: error.message });
+          }
+          throw error;
         }
 
         const event = receiver.normalize(req.body);
@@ -317,15 +363,17 @@ export async function hookRoutes(rawApp: FastifyInstance) {
         const firing = firingFor(type, event, config);
         if (!firing) return reply.status(202).send({ matched: false });
         const { matched: _matched, ...rest } = firing;
+        const idempotencyKey =
+          typeof req.headers["idempotency-key"] === "string"
+            ? req.headers["idempotency-key"]
+            : (receiver.deliveryKeyOf?.(event) ?? null);
 
         let fired;
         try {
           fired = await fireTrigger(
             trigger,
             rest,
-            typeof req.headers["idempotency-key"] === "string"
-              ? `hook:${trigger.id}:${deliveryKey(req.headers["idempotency-key"])}`
-              : undefined,
+            idempotencyKey ? `hook:${trigger.id}:${deliveryKey(idempotencyKey)}` : undefined,
           );
         } catch (err) {
           if (err instanceof DeliveryPendingError)

@@ -109,6 +109,23 @@ describe("GET /api/setup/status", () => {
     expect(res.json().steps.anyAgentKey.done).toBe(false);
   });
 
+  it("is set up with an OpenCode Zen / Go key as the only agent credential", async () => {
+    mockListSecrets.mockResolvedValue([{ name: "OPENCODE_API_KEY" }, { name: "GITHUB_TOKEN" }]);
+    mockRetrieveSecret.mockRejectedValue(new Error("not found"));
+    mockCheckRuntimeHealth.mockResolvedValue(true);
+
+    const res = await app.inject({ method: "GET", url: "/api/setup/status" });
+
+    expect(res.statusCode).toBe(200);
+    const body = res.json();
+    expect(body.isSetUp).toBe(true);
+    expect(body.steps.opencodeConfigured.done).toBe(true);
+    expect(body.steps.anyAgentKey.done).toBe(true);
+    // The key is OpenCode's alone: no other agent reads it.
+    expect(body.steps.anthropicKey.done).toBe(false);
+    expect(body.steps.openaiKey.done).toBe(false);
+  });
+
   it("stays set up when runtime is unhealthy but keys exist", async () => {
     mockListSecrets.mockResolvedValue([{ name: "ANTHROPIC_API_KEY" }, { name: "GITHUB_TOKEN" }]);
     mockRetrieveSecret.mockRejectedValue(new Error("not found"));
@@ -156,7 +173,7 @@ describe("GET /api/setup/status", () => {
     expect(res.json().steps.anyAgentKey.done).toBe(true);
   });
 
-  it("detects Codex app-server mode by name when CODEX_AUTH_MODE cannot be decrypted", async () => {
+  it("keeps an old installation reachable without reporting app-server as a usable agent credential", async () => {
     mockListSecrets.mockResolvedValue([
       { name: "GITHUB_TOKEN" },
       { name: "CODEX_AUTH_MODE" },
@@ -168,8 +185,9 @@ describe("GET /api/setup/status", () => {
     const res = await app.inject({ method: "GET", url: "/api/setup/status" });
 
     expect(res.json().isSetUp).toBe(true);
-    expect(res.json().steps.codexAppServer.done).toBe(true);
-    expect(res.json().steps.anyAgentKey.done).toBe(true);
+    expect(res.json().steps.codexAppServer).toBeUndefined();
+    expect(res.json().steps.anyAgentKey.done).toBe(false);
+    expect(mockRetrieveSecret).not.toHaveBeenCalled();
   });
 
   it("detects Gemini Vertex AI mode by name when GEMINI_AUTH_MODE cannot be decrypted", async () => {
@@ -403,6 +421,7 @@ describe("POST /api/setup/validate/repo", () => {
       repo: { fullName: "acme/example.dev", defaultBranch: "main", isPrivate: true },
     });
     expect(fetchMock).toHaveBeenCalledWith("https://api.github.com/repos/acme/example.dev", {
+      redirect: "error",
       headers: { "User-Agent": "Optio", Authorization: "Bearer stored-token" },
     });
   });

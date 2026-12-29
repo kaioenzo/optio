@@ -38,6 +38,19 @@ export const LINK_CODEX_CHATGPT_LOGIN: readonly string[] = [
   `fi`,
 ];
 
+/**
+ * Script lines that sign `codex exec` in with the stored OpenAI key. The key
+ * is stored and injected as `OPENAI_API_KEY`, but `codex exec` reads only
+ * `CODEX_API_KEY` (a login in `$CODEX_HOME/auth.json` aside, which a run's own
+ * home never has) and otherwise sends no credentials at all. Only for a run
+ * that signs in with a key: a Bedrock run that happens to have
+ * an OpenAI key in its env is left alone, and so is a `CODEX_API_KEY` the
+ * work set itself.
+ */
+export const EXPORT_CODEX_API_KEY: readonly string[] = [
+  `if [ "\${OPTIO_CODEX_AUTH_MODE:-api-key}" = "api-key" ] && [ -n "\${OPENAI_API_KEY:-}" ] && [ -z "\${CODEX_API_KEY:-}" ]; then export CODEX_API_KEY="$OPENAI_API_KEY"; fi`,
+];
+
 /** A TOML basic string: quoted, with quotes, backslashes, and control characters escaped. */
 export function tomlString(value: string): string {
   let out = '"';
@@ -61,11 +74,15 @@ export function tomlKey(key: string): string {
 
 /**
  * The `config.toml` fragment declaring these MCP servers to Codex, in the
- * order given. Empty when there are none.
+ * order given. Empty when there are none. Stdio tables only: an http server
+ * has no command for Codex to run.
  */
-export function codexMcpConfigToml(servers: Record<string, CodexMcpServer>): string {
+export function codexMcpConfigToml(
+  servers: Record<string, CodexMcpServer | { type: "http"; url: string }>,
+): string {
   const lines: string[] = [];
   for (const [name, server] of Object.entries(servers)) {
+    if (!("command" in server)) continue;
     lines.push(`[mcp_servers.${tomlKey(name)}]`);
     lines.push(`command = ${tomlString(server.command)}`);
     lines.push(`args = [${server.args.map(tomlString).join(", ")}]`);

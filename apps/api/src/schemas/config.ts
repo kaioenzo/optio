@@ -1,3 +1,4 @@
+import { mcpEndpoint, mcpHeaders, refineMcpTransport } from "./mcp-transport.js";
 /**
  * Zod schemas for config as code (docs/config-as-code.md): the manifest
  * format `POST /api/config/apply` and the configuration directory accept, and
@@ -84,6 +85,7 @@ const WhenSchema = z
     z.object({ sentry: z.record(z.unknown()) }).strict(),
     z.object({ alertmanager: z.record(z.unknown()) }).strict(),
     z.object({ datadog: z.record(z.unknown()) }).strict(),
+    z.object({ jenkins: z.record(z.unknown()) }).strict(),
   ])
   .describe(
     "What starts it: one key — the trigger type — holding that trigger's config. Absent = on demand.",
@@ -206,7 +208,7 @@ const PromptManifestSchema = z.object({ ...base("Prompt"), spec: PromptSpecSchem
 
 /**
  * The settings a Repo manifest may name — what `PATCH /api/repos/:id` takes,
- * minus the Slack webhook (a credential). Only the named ones are managed.
+ * minus the Slack webhook and worktree setup (explicit admin opt-in).
  */
 export const RepoSettingsSchema = z
   .object({
@@ -243,6 +245,10 @@ export const RepoSettingsSchema = z
     maxConcurrentTasks: z.number().int().min(1).max(50).optional(),
     maxPodInstances: z.number().int().min(1).max(20).optional(),
     maxAgentsPerPod: z.number().int().min(1).max(50).optional(),
+    podScope: z
+      .enum(["repo", "run"])
+      .optional()
+      .describe("`run` gives every task and PR review its own pod; `repo` shares one per repo"),
     reviewEnabled: z.boolean().optional(),
     reviewTrigger: z.enum(["manual", "on_pr", "on_ci_pass"]).optional(),
     reviewPromptTemplate: z.string().nullable().optional(),
@@ -295,14 +301,18 @@ const RepoManifestSchema = z.object({ ...base("Repo"), spec: RepoSpecSchema }).s
 
 const McpServerSpecSchema = z
   .object({
-    command: z.string().min(1),
+    transport: z.enum(["stdio", "http"]).optional(),
+    command: z.string().min(1).optional(),
     args: z.array(z.string()).optional(),
     env: z.record(z.string()).optional().describe("Values may be `${{SECRET_NAME}}` references"),
     installCommand: z.string().nullable().optional(),
+    url: mcpEndpoint.optional(),
+    headers: mcpHeaders.optional().describe("Values may be `${{SECRET_NAME}}` references"),
     repo: repoUrl.nullable().optional().describe("Scope it to one repo; absent = the workspace"),
     enabled: z.boolean().optional(),
   })
-  .strict();
+  .strict()
+  .superRefine(refineMcpTransport);
 
 const McpServerManifestSchema = z
   .object({ ...base("McpServer"), spec: McpServerSpecSchema })

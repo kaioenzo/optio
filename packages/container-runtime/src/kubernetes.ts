@@ -1,3 +1,4 @@
+import { stripTrailingSlashes } from "@optio/shared";
 import {
   KubeConfig,
   CoreV1Api,
@@ -20,7 +21,10 @@ import {
 } from "@kubernetes/client-node";
 import { Writable, PassThrough } from "node:stream";
 import {
+  assertStoredUserNamespace,
+  assertUserNamespaceForPrivileges,
   describeError,
+  parseIntEnv,
   type ContainerSpec,
   type ContainerHandle,
   type ContainerStatus,
@@ -40,14 +44,22 @@ import type {
 import { execRunProtocol } from "./run-protocol.js";
 
 const CONTAINER_NAME = "main";
-const POD_READY_TIMEOUT_MS = 120_000;
+/**
+ * How long a new pod may take to reach Running (scheduling, a node coming up,
+ * the image pull). Same setting and default as the API's workload service
+ * (`k8s-workload-service.ts`), read per call so a changed env applies.
+ */
+function podReadyTimeoutMs(): number {
+  return parseIntEnv("OPTIO_POD_READY_TIMEOUT_MS", 300_000);
+}
 const POD_READY_POLL_MS = 1_000;
 
 /**
  * Capabilities that are permitted to be added to container security contexts.
  * Any capability not in this set will be rejected during pod creation.
- * Dangerous capabilities like SYS_ADMIN are intentionally excluded to prevent
- * privilege escalation.
+ * SYS_ADMIN and SYS_PTRACE (the privileged Docker-in-Docker pod's) are
+ * accepted only in a pod with its own user namespace (`hostUsers: false`):
+ * `assertUserNamespaceForPrivileges` refuses them anywhere else.
  */
 export const ALLOWED_CAPABILITIES = new Set([
   "AUDIT_WRITE",
@@ -64,7 +76,9 @@ export const ALLOWED_CAPABILITIES = new Set([
   "SETGID",
   "SETPCAP",
   "SETUID",
+  "SYS_ADMIN",
   "SYS_CHROOT",
+  "SYS_PTRACE",
 ]);
 
 /**
@@ -88,6 +102,9 @@ export class KubernetesContainerRuntime implements ContainerRuntime {
   }
 
   async create(spec: ContainerSpec): Promise<ContainerHandle> {
+    // uid 0, SYS_ADMIN / SYS_PTRACE and Unconfined profiles only ever go into
+    // a pod with its own user namespace, and only if the API server keeps it.
+    const needsUserNamespace = assertUserNamespaceForPrivileges(spec);
     await this.ensureNamespace();
 
     const podName =
@@ -221,7 +238,13 @@ export class KubernetesContainerRuntime implements ContainerRuntime {
 
       secCtx.capabilities = caps;
       secCtx.allowPrivilegeEscalation = false;
-      secCtx.seccompProfile = { type: "RuntimeDefault" };
+      secCtx.seccompProfile = { type: spec.seccompProfile ?? "RuntimeDefault" };
+      if (spec.runAsUser !== undefined) {
+        secCtx.runAsUser = spec.runAsUser;
+      }
+      if (spec.appArmorProfile) {
+        secCtx.appArmorProfile = { type: spec.appArmorProfile };
+      }
       container.securityContext = secCtx;
     }
 
@@ -277,6 +300,8 @@ export class KubernetesContainerRuntime implements ContainerRuntime {
     if (spec.tolerations && spec.tolerations.length > 0) {
       podSpec.tolerations = spec.tolerations as V1PodSpec["tolerations"];
     }
+    // A sandboxed runtime such as gVisor or Kata (docs/agent-policy.md).
+    if (spec.runtimeClassName) podSpec.runtimeClassName = spec.runtimeClassName;
     // Workload identity (GKE / EKS IRSA). The token itself is never mounted.
     if (spec.serviceAccountName) {
       podSpec.serviceAccountName = spec.serviceAccountName;
@@ -305,6 +330,20 @@ export class KubernetesContainerRuntime implements ContainerRuntime {
     });
 
     const uid = created.metadata?.uid ?? podName;
+
+    // The create response is the object as stored. An API server without
+    // user namespaces drops hostUsers silently; such a pod would run its
+    // privileges as root on the node, so it is deleted before it is used.
+    // (Its userns-guard init container keeps the main container from
+    // starting meanwhile, and catches a kubelet that ignores the field.)
+    if (needsUserNamespace) {
+      try {
+        assertStoredUserNamespace(created.spec, `Pod "${podName}"`);
+      } catch (err) {
+        await this.destroy({ id: uid, name: podName }).catch(() => {});
+        throw err;
+      }
+    }
 
     // Wait for the pod to reach Running state
     await this.waitForPodRunning(podName);
@@ -541,7 +580,7 @@ export class KubernetesContainerRuntime implements ContainerRuntime {
    * Throws if the path is not under any allowed prefix.
    */
   private validateHostPath(path: string): void {
-    const normalizedPath = path.replace(/\/+$/, "");
+    const normalizedPath = stripTrailingSlashes(path);
     const allowed = ALLOWED_HOST_PATH_PREFIXES.some(
       (prefix) => normalizedPath === prefix || normalizedPath.startsWith(prefix + "/"),
     );
@@ -606,7 +645,8 @@ export class KubernetesContainerRuntime implements ContainerRuntime {
   ]);
 
   private async waitForPodRunning(podName: string): Promise<void> {
-    const deadline = Date.now() + POD_READY_TIMEOUT_MS;
+    const timeoutMs = podReadyTimeoutMs();
+    const deadline = Date.now() + timeoutMs;
 
     while (Date.now() < deadline) {
       const pod = await this.coreApi.readNamespacedPodStatus({
@@ -637,7 +677,7 @@ export class KubernetesContainerRuntime implements ContainerRuntime {
     }
 
     throw new Error(
-      `Timed out waiting for pod "${podName}" to reach Running state after ${POD_READY_TIMEOUT_MS / 1000}s`,
+      `Timed out waiting for pod "${podName}" to reach Running state after ${timeoutMs / 1000}s`,
     );
   }
 

@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { CodexAdapter } from "./codex.js";
+import { CodexAdapter, checkCodexAuthMode } from "./codex.js";
 
 const adapter = new CodexAdapter();
 
@@ -27,10 +27,15 @@ describe("CodexAdapter", () => {
       expect(result.missing).toEqual(["OPENAI_API_KEY"]);
     });
 
-    it("does not require OPENAI_API_KEY in app-server mode", () => {
-      const result = adapter.validateSecrets([], "app-server");
-      expect(result.valid).toBe(true);
-      expect(result.missing).toEqual([]);
+    it("refuses a legacy app-server sign-in even if a billable key is available", () => {
+      expect(() => adapter.validateSecrets([], "app-server")).toThrow(/OPENAI_API_KEY/);
+      expect(() => adapter.validateSecrets(["OPENAI_API_KEY"], "app-server")).toThrow(
+        /CODEX_AUTH_MODE/,
+      );
+    });
+
+    it.each(["unknown", "", "api-key "])("blocks an unrecognized mode at launch: %s", (mode) => {
+      expect(() => checkCodexAuthMode(mode)).toThrow(/unreadable or unsupported/);
     });
 
     it("does not require OPENAI_API_KEY in chatgpt mode", () => {
@@ -121,24 +126,14 @@ describe("CodexAdapter", () => {
       expect(config.requiredSecrets).toEqual(["OPENAI_API_KEY"]);
     });
 
-    it("does not require OPENAI_API_KEY in app-server mode", () => {
-      const config = adapter.buildContainerConfig({
-        ...baseInput,
-        codexAuthMode: "app-server",
-        codexAppServerUrl: "ws://localhost:3900/v1/connect",
-      });
-      expect(config.requiredSecrets).toEqual([]);
-      expect(config.requiredSecrets).not.toContain("OPENAI_API_KEY");
-    });
-
-    it("sets OPTIO_CODEX_AUTH_MODE and OPTIO_CODEX_APP_SERVER_URL in app-server mode", () => {
-      const config = adapter.buildContainerConfig({
-        ...baseInput,
-        codexAuthMode: "app-server",
-        codexAppServerUrl: "ws://localhost:3900/v1/connect",
-      });
-      expect(config.env.OPTIO_CODEX_AUTH_MODE).toBe("app-server");
-      expect(config.env.OPTIO_CODEX_APP_SERVER_URL).toBe("ws://localhost:3900/v1/connect");
+    it("rejects stale app-server configurations before creating a pod environment", () => {
+      expect(() =>
+        adapter.buildContainerConfig({
+          ...baseInput,
+          codexAuthMode: "app-server",
+          codexAppServerUrl: "ws://never-show-this",
+        }),
+      ).toThrow(/app-server.*OpenAI API key/);
     });
 
     it("signs in through the pod's ChatGPT login in chatgpt mode, with no key", () => {
@@ -187,6 +182,12 @@ describe("CodexAdapter", () => {
       expect(result.prUrl).toBe("https://github.com/org/repo/pull/42");
     });
 
+    it("separates adjacent repository and PR links", () => {
+      const url = "https://github.com/org/repo/pull/42";
+      const logs = `See https://github.com/org/repo,${url}`;
+      expect(adapter.parseResult(0, logs).prUrl).toBe(url);
+    });
+
     it("extracts cost from usage data in JSON events", () => {
       const logs = [
         '{"type":"message","role":"assistant","content":"Working on it"}',
@@ -226,6 +227,18 @@ describe("CodexAdapter", () => {
       ].join("\n");
       const result = adapter.parseResult(0, logs);
       expect(result.summary).toBe("All done, PR created");
+    });
+
+    it("extracts summary from the last agent_message item (current codex exec --json)", () => {
+      const logs = [
+        '{"type":"thread.started","thread_id":"t-1"}',
+        '{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"Hi!"}}',
+        '{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":2}}',
+      ].join("\n");
+      const result = adapter.parseResult(0, logs);
+      expect(result.success).toBe(true);
+      expect(result.summary).toBe("Hi!");
+      expect(result.outputTokens).toBe(2);
     });
 
     it("truncates long summaries", () => {

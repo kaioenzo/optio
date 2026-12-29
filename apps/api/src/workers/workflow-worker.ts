@@ -1,4 +1,8 @@
-import { BUDGET_RETRY_MS, runBudgetHold } from "../services/usage-budget-service.js";
+import {
+  BUDGET_RETRY_MS,
+  runBudgetHold,
+  admissionHoldMessage,
+} from "../services/usage-budget-service.js";
 import { workCredentialProfile } from "../services/pod-isolation.js";
 import { Worker, Queue } from "bullmq";
 import {
@@ -7,12 +11,14 @@ import {
   DEFAULT_MAX_TURNS_CODING,
   parseIntEnv,
   describeError,
+  isDuplicateMcpNameError,
+  isCodexSignInError,
   stripNul,
 } from "@optio/shared";
 import { getEventParser } from "../services/event-parsers.js";
 import { db } from "../db/client.js";
 import { workflowRuns, workRuns } from "../db/schema.js";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { updatedAtMatches } from "../utils/pg-timestamp.js";
 import * as workflowService from "../services/workflow-service.js";
 import {
@@ -54,6 +60,8 @@ import { addUsage } from "../services/run-usage.js";
 import { activityFlusher } from "../services/activity-flush.js";
 import { WORKFLOW_CLAIM_KEY, withClaimLock } from "../services/claim-lock.js";
 import { resolvePodSecrets } from "../services/secret-service.js";
+import { registerRunSecrets, runSecretValues } from "../services/log-redaction.js";
+import { attributeRunCredentials } from "../services/run-credentials.js";
 import { recordAuthEvent } from "../services/auth-failure-detector.js";
 import {
   buildInitialClaudeStreamMessage,
@@ -135,7 +143,7 @@ export function buildWorkflowAgentCommand(
 
 // ── Worker ─────────────────────────────────────────────────────────────────────
 
-export function jobSignInFor(
+function jobSignInFor(
   agentRuntime: string,
   env: Record<string, string>,
 ): workflowPool.JobSignIn | undefined {
@@ -216,7 +224,7 @@ export function startWorkflowWorker() {
           .where(
             and(
               eq(workflowRuns.id, workflowRunId),
-              sql`${workflowRuns.errorMessage} LIKE 'Usage budget reached:%'`,
+              admissionHoldMessage(workflowRuns.errorMessage),
             ),
           );
 
@@ -319,6 +327,13 @@ export function startWorkflowWorker() {
         // Personal work runs with its owner's secrets; organization work never
         // sees anyone's (see services/work-ownership.ts).
         const workflowUserId = workflow.ownerUserId ?? null;
+        // Record which credentials this run is given (run-credentials.ts).
+        attributeRunCredentials({
+          kind: "job-run",
+          id: workflowRunId,
+          workspaceId,
+          userId: workflowUserId,
+        });
         const picked = await resolvePodSecrets(workflow.podSecrets, {
           workspaceId,
           ownerUserId: workflowUserId,
@@ -347,11 +362,12 @@ export function startWorkflowWorker() {
           runId: workflowRunId,
           controllerRunKind: "work-run" as const,
         };
+        const connectionEnv = await connectionShellEnv(environmentInput);
         Object.assign(
           env,
           await buildAgentEnvironment(environmentInput, log),
           // Last: a connection's shell env is the Job's own choice.
-          await connectionShellEnv(environmentInput),
+          connectionEnv,
         );
 
         // ── Provision pod (shared across runs within the workflow) ────
@@ -369,7 +385,12 @@ export function startWorkflowWorker() {
           memoryRequest: envSpec?.memoryRequest ?? null,
           memoryLimit: envSpec?.memoryLimit ?? null,
           jobSignIn: command ? undefined : jobSignInFor(workflow.agentRuntime, env),
+          reserveSlot: true,
         });
+        // The attempt holds a slot on the pod from here (taken with the pick,
+        // so runs picking at once never share one free slot); the finally
+        // gives it back unless the run goes on without this instance.
+        workflowPodId = pod.id;
 
         // Record the assigned pod on the run so reconcile/zombie code can find
         // it, and remember it as lastPodId for retry affinity.
@@ -396,16 +417,16 @@ export function startWorkflowWorker() {
         // once the supervisor runs; any API instance can attach to the
         // run's output from here on, and this one does so right away.
         executionAttempted = true;
+        // Its secrets, masked in its output wherever it is stored or shown.
+        await registerRunSecrets(workflowRunId, runSecretValues(env, [picked.env, connectionEnv]));
         const started = await workflowPool.startRunInPod(pod, workflowRunId, agentCommand, env, {
+          slotReserved: true,
           // For claude-code, the prompt arrives via stdin (stream-json mode).
           initialStdin:
             !command && workflow.agentRuntime === "claude-code"
               ? buildInitialClaudeStreamMessage(rendered)
               : "",
         });
-        // The attempt holds a slot on the pod from here; the finally gives it
-        // back unless the run goes on without this instance.
-        workflowPodId = pod.id;
         if (started.output.trim()) {
           log.debug({ setup: started.output.slice(-2000) }, "Run setup output");
         }
@@ -454,8 +475,15 @@ export function startWorkflowWorker() {
           if (currentRun && currentRun.state !== WorkflowRunState.COMPLETED) {
             const fromState = currentRun.state as WorkflowRunState;
 
-            // Provisioning retry for recoverable errors
-            if (fromState === WorkflowRunState.RUNNING && !executionAttempted) {
+            // MCP conflicts and broken Codex defaults require a configuration
+            // change. Leave the normal retry budget intact for a manual retry.
+            const message = describeError(err);
+            if (
+              fromState === WorkflowRunState.RUNNING &&
+              !executionAttempted &&
+              !isDuplicateMcpNameError(message) &&
+              !isCodexSignInError(message)
+            ) {
               const MAX_PROVISIONING_RETRIES = 3;
               if (provisioningRetryCount < MAX_PROVISIONING_RETRIES) {
                 log.warn(
@@ -468,7 +496,7 @@ export function startWorkflowWorker() {
                   workflowRunId,
                   fromState,
                   WorkflowRunState.FAILED,
-                  { errorMessage: describeError(err) },
+                  { errorMessage: message },
                   { startedAt: attemptStartedAt },
                 );
                 if (!failed) throw err;
@@ -501,8 +529,8 @@ export function startWorkflowWorker() {
                 WorkflowRunState.FAILED,
                 {
                   errorMessage: executionAttempted
-                    ? `Execution outcome unknown: ${describeError(err)}. Inspect before retrying.`
-                    : describeError(err),
+                    ? `Execution outcome unknown: ${message}. Inspect before retrying.`
+                    : message,
                   recoveryRequired: executionAttempted,
                   finishedAt: new Date(),
                 },

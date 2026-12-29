@@ -1,3 +1,4 @@
+import { auditEvent } from "./audit.js";
 import { and, eq } from "drizzle-orm";
 import {
   normalizeRepoUrl,
@@ -5,21 +6,31 @@ import {
   type PrReviewVerdict,
   type PrReviewFileComment,
 } from "@optio/shared";
-import type { ControllerPrincipal } from "./controller-auth.js";
-import { ControllerError, requireChange, requireManage, tenant } from "./controller-access.js";
+import { reviewControllerGrant, type ControllerPrincipal } from "./controller-auth.js";
+import {
+  ControllerError,
+  requireChange,
+  requireReviewWorkspace,
+  tenant,
+} from "./controller-access.js";
 import { getControllerWork } from "./controller-service.js";
 import { db } from "../db/client.js";
 import { repos, prReviewChatMessages } from "../db/schema.js";
 import * as reviews from "./pr-review-service.js";
+import { agentMergeBlocker } from "./auto-merge-guard.js";
+import { mergeConfirmationRequired } from "./deployment-settings.js";
 
 async function reviewTarget(p: ControllerPrincipal, id: string, write = false) {
   const work = await getControllerWork(p, id);
   if (work.kind !== "review") throw new ControllerError(400, "Use a review id");
-  if (write) requireChange(p, work.data);
+  if (write) {
+    requireReviewWorkspace(p);
+    requireChange(p, work.data);
+  }
   return work.data;
 }
 export async function createControllerReview(p: ControllerPrincipal, prUrl: string) {
-  requireManage(p);
+  requireReviewWorkspace(p);
   const parsed = parsePrUrl(prUrl);
   if (!parsed) throw new ControllerError(400, "Invalid PR URL");
   const repoUrl = normalizeRepoUrl(`https://${parsed.host}/${parsed.owner}/${parsed.repo}`);
@@ -108,12 +119,23 @@ export async function sendControllerReviewMessage(
   const row = await reviewTarget(p, id, true);
   if (["reviewing", "waiting_ci", "queued"].includes(row.state))
     throw new ControllerError(409, "Wait for the review to finish before sending a message");
-  await reviews.postReviewChat({ prReviewId: id, message, userId: p.actor.userId ?? undefined });
+  const controllerGrant = p.actor.userId ? undefined : reviewControllerGrant(p);
+  if (!p.actor.userId && !controllerGrant)
+    throw new ControllerError(
+      403,
+      "Review chat requires an authenticated workspace member or active organization run.",
+    );
+  await reviews.postReviewChat({
+    prReviewId: id,
+    message,
+    userId: p.actor.userId ?? undefined,
+    controllerGrant,
+  });
   return { id, accepted: true, href: `/reviews/${id}` };
 }
 export async function controllerPrStatus(p: ControllerPrincipal, id: string) {
   const row = await reviewTarget(p, id);
-  return reviews.getPrStatus(row.prUrl);
+  return reviews.getPrStatus(row.prUrl, { credentialsWorkspaceId: row.workspaceId ?? null });
 }
 
 export async function mergeControllerPr(
@@ -121,9 +143,40 @@ export async function mergeControllerPr(
   id: string,
   mergeMethod: "merge" | "squash" | "rebase",
 ) {
+  requireReviewWorkspace(p);
   const work = await getControllerWork(p, id);
   requireChange(p, work.data);
   const prUrl = work.kind === "review" || work.kind === "run" ? work.data.prUrl : null;
   if (!prUrl) throw new ControllerError(400, "This work has no pull request");
-  return reviews.mergePr({ prUrl, mergeMethod, userId: p.actor.userId ?? undefined });
+  // While the deployment's merge confirmation is on, a person merges; an
+  // agent run's own token doesn't (auto-merge-guard.ts).
+  const agentMerge = (await mergeConfirmationRequired()) ? agentMergeBlocker(p) : null;
+  const audit = { via: "mcp", prUrl, mergeMethod, id, runId: p.run?.id, agentId: p.run?.agentId };
+  const record = (action: string, success: boolean, reason?: string) =>
+    void auditEvent({
+      action,
+      userId: p.actor.userId,
+      workspaceId: p.actor.workspaceId,
+      clientIp: null,
+      success,
+      details: { ...audit, reason },
+    });
+  if (agentMerge) {
+    record("pr.merge", false, "agent_merge_refused");
+    throw new ControllerError(403, agentMerge);
+  }
+  try {
+    const merged = await reviews.mergePr({
+      prUrl,
+      mergeMethod,
+      userId: p.actor.userId ?? undefined,
+      workspaceId: p.actor.workspaceId,
+      credentialsWorkspaceId: work.data.workspaceId ?? null,
+    });
+    record("pr.merge", true);
+    return merged;
+  } catch (err) {
+    record("pr.merge", false, err instanceof Error ? err.message : String(err));
+    throw err;
+  }
 }

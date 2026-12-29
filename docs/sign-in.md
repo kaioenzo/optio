@@ -56,11 +56,86 @@ checks the machine owner's permission again before using it. For upgrades with
 no deployment admin yet, the founding workspace's admin retains shared-credential
 administration until a deployment admin is appointed.
 
+### Admins of every workspace (the "Optio admin")
+
+The deployment admins are a group: any of them adds or removes others under
+Settings → Access → Sign-in → Deployment admins (never the last one), and Helm
+lists more by email (`auth.deploymentAdmins`, `OPTIO_DEPLOYMENT_ADMINS`). Both
+changes are logged (`sign_in.deployment_admin_added` / `_removed`). By default
+a deployment admin acts only in the workspaces they belong to.
+
+**Settings → Access → Admins of every workspace**
+(`deployment-admins.all-workspaces`; off by default) makes every deployment
+admin an admin of **every** workspace as well — one they aren't a member of,
+and one they belong to with a lower role. Either place can turn it on:
+
+- **In the app.** A deployment admin turns it on or off there. Each change is
+  logged (`deployment_settings.update`).
+- **In the deployment's config.** `OPTIO_DEPLOYMENT_ADMINS_ALL_WORKSPACES`
+  (`true` or `false`; Helm `auth.deploymentAdminsAllWorkspaces`, which is
+  `null` by default and renders the variable only when set). When the config
+  sets it, **the config wins**: whatever was saved in the app no longer
+  applies, `GET /api/deployment-settings` reports
+  `source: "config"` and `configEnv: "OPTIO_DEPLOYMENT_ADMINS_ALL_WORKSPACES"`,
+  `PUT` refuses to change it (409, "Set by … in the deployment config; change it there"), and Settings
+  shows the value greyed out with "Set by OPTIO_DEPLOYMENT_ADMINS_ALL_WORKSPACES
+  in the deployment config". Unset (or empty), the app's value applies.
+
+  A value saved in the app before the config pinned the switch is kept, not
+  cleared: when the config stops setting the variable, that saved value
+  applies again, without any notice. Check Settings → Access after removing
+  the variable (or turn the switch off there first).
+
+It is a role, not a membership: nothing is written to the workspace, and it
+lasts only while both hold — the person is a deployment admin and the switch
+is on. Taking someone out of the group, or turning the switch off, ends their
+access (a replica notices a changed switch within a few seconds).
+`getUserRole` (`getWorkspaceAccess`, `services/workspace-service.ts`) applies
+it, so the auth plugin, `requireRole`, the WebSockets, PATs on the controller
+MCP and every route that asks for the caller's role follow it. Like any
+workspace admin they see the workspace's private rows read-only, with their
+owners, and may delete them; they can't use or change someone else's private
+work, secrets or connections.
+
+The workspace sees who can act in it:
+
+- **Members list.** `GET /api/workspaces/:id/members` returns
+  `deploymentAdmins` next to `members`: every deployment admin, with their
+  email and their own membership role there or null. Workspace settings →
+  Members lists them under the members, marked "Deployment admin" ("not a
+  member" / "also a viewer"). So while the switch is on, **every workspace's
+  members list shows every deployment admin's email** to the people in it.
+- **Activity log.** The first request each day that a deployment admin makes
+  in a workspace through the grant (no membership, or a lower role) — from the
+  web, the CLI, a token, the controller MCP (`/api/mcp`) or a WebSocket, and
+  in a workspace that `/api/workspaces/:id/*` names (renaming it, managing its
+  members, switching to it) while another one is active —
+  writes `workspace.deployment_admin_access` to that workspace's activity
+  (`accessNotingDeploymentAdmin` in `services/deployment-admin-audit.ts`,
+  which every place resolving a caller's role for a request goes through; one
+  entry per person, per workspace, per UTC day, remembered in Redis).
+  When a deployment admin deletes a workspace through the grant, the
+  deployment's log retains a `workspace.deleted` entry with the administrator,
+  workspace ID and workspace name. Only deployment admins can read it.
+- **Workspace switcher.** `GET /api/workspaces` lists the workspaces the grant
+  reaches marked `viaDeploymentAdmin: true` ("Deployment admin").
+
+Who is _in_ a workspace stays a matter of membership (`getMembershipRole`):
+when a workspace admin acts on another person's private rows — deleting their
+private secret with `?userId=` — that person must be a member. Anyone signed
+in may be able to create a workspace and be its admin, so a deployment admin
+being "in" every workspace must not put their own private secrets within every
+such admin's reach.
+
 ## Browser authentication
 
-Browser login starts through the web application's `/api/auth/:provider/login`
-proxy. It creates a private verifier cookie and sends its SHA-256 challenge to
-the API. The OAuth state and final exchange code retain that challenge, and
+Browser login starts at the web application's `/auth/login/:provider` (a
+path the web server owns, like `/auth/callback`, so an ingress that sends
+`/api` straight to the API still routes it to the web), which hands the
+request to the web's `/api/auth/:provider/login` proxy. The proxy creates a
+private verifier cookie and sends its SHA-256 challenge to the API; the API
+refuses a browser sign-in that arrives without one ("Start sign-in from the
+web app"). The OAuth state and final exchange code retain that challenge, and
 the callback exchanges the code only with the originating browser's verifier.
 State and exchange codes are consumed atomically in Redis. Native CLI login
 continues to use its own PKCE verifier.
@@ -254,7 +329,7 @@ linking) only with **Trust the identity provider's email attributes**
 (`trustEmail`, `SAML_TRUST_EMAIL`, default off): turn it on only when people
 cannot change their own email at the IdP. Linking also needs `linkByEmail`. An email address is required; a missing
 configured stable ID attribute rejects sign-in instead of falling back to NameID.
-Groups are read from the assertion; group authorization is added in its separate split.
+Groups are read from the assertion and follow the access rules below.
 
 Environment configuration: `SAML_METADATA_URL` or `SAML_METADATA_XML`,
 `SAML_ENTRY_POINT`, `SAML_IDP_ENTITY_ID`, `SAML_IDP_CERT`, `SAML_SP_ENTITY_ID`,
@@ -314,13 +389,18 @@ turn it on only when people cannot change their own address in the directory.
 
 Groups come from `memberOf`, or a group search with base DN and filter
 (default `(|(member={{dn}})(uniqueMember={{dn}})(memberUid={{username}}))`).
-Both full group DNs and their CNs are returned as provider claims; this split does not grant roles from groups.
+Admin, required and workspace access groups are matched against each group's
+CN (case-insensitive), not its full DN: two groups with the same CN in
+different OUs count as the same group. Keep those names unique, or narrow
+`groupBaseDn` / `groupFilter` (search mode) to the OU that holds them.
 Environment configuration uses `LDAP_URL`, `LDAP_USER_BASE_DN`,
 `LDAP_BIND_DN`, `LDAP_BIND_PASSWORD`, `LDAP_START_TLS`, `LDAP_CA_PEM`,
 `LDAP_USER_FILTER`, `LDAP_USERNAME_ATTRIBUTE`, `LDAP_EMAIL_ATTRIBUTE`,
 `LDAP_DISPLAY_NAME_ATTRIBUTE`, `LDAP_GROUP_MODE`, `LDAP_GROUP_BASE_DN`,
-`LDAP_GROUP_FILTER`, `LDAP_TRUST_EMAIL` and
-`LDAP_DISPLAY_NAME`. The username field's label is set in the app.
+`LDAP_GROUP_FILTER`, `LDAP_ADMIN_GROUPS`, `LDAP_REQUIRED_GROUPS`,
+`LDAP_AUTO_JOIN_ORGANIZATION`, `LDAP_LINK_BY_EMAIL`, `LDAP_TRUST_EMAIL` and
+`LDAP_DISPLAY_NAME` (Helm `auth.ldap.*`, including `adminGroups` and
+`requiredGroups`). The username field's label is set in the app.
 
 `POST /api/auth/ldap/login` takes `{ username, password }` and returns a
 one-time browser auth code; `cli: true` returns a personal access token.
@@ -348,3 +428,45 @@ verification requires `OPTIO_IDP_ALLOW_INSECURE_TLS=true` on the deployment;
 prefer a private CA. An Active Directory account flagged disabled
 (`userAccountControl` ACCOUNTDISABLE) is refused even if the directory accepts
 its bind.
+
+## Access, groups and account linking
+
+Providers with group settings share these rules:
+
+- **Required groups**: membership in at least one is required to sign in.
+- **Admin groups**: members become deployment admins; losing a group-granted
+  role removes it, except for the last enabled deployment admin or an env admin.
+- **Workspace access groups**: provider-qualified groups may join their mapped workspaces, with member or viewer role. Only deployment admins change these mappings.
+- **Allowed domains**: require a verified email. Empty means unrestricted.
+
+Group matching is case-insensitive. Workspace membership mappings include the provider and its issuer authority, so another provider's matching group name does not grant access.
+
+Automatic joining of the organization workspace defaults to **off**. Enable
+it per provider in Settings → Sign-in (`autoJoinOrganization`; for environment-configured OpenID Connect
+`OIDC_AUTO_JOIN_ORGANIZATION`, Helm `auth.oidc.autoJoinOrganization`; for LDAP
+`LDAP_AUTO_JOIN_ORGANIZATION`, Helm `auth.ldap.autoJoinOrganization`). Otherwise new
+people get their own workspace, or join through existing verified-domain or
+group rules. Existing workspaces are never implicitly adopted. Bootstrap marks
+its workspace as the organization workspace; an opted-in provider without one
+creates a new workspace. An ordinary first joiner receives member access,
+not administrator access; deployment admins administer the organization
+workspace (they are made its admins when it is created, when appointed in the
+app, and when they sign in with organization joining on).
+
+Admin and required groups can also be configured with `OIDC_ADMIN_GROUPS` and `OIDC_REQUIRED_GROUPS` (Helm `auth.oidc.adminGroups` / `auth.oidc.requiredGroups`), or for LDAP `LDAP_ADMIN_GROUPS` and `LDAP_REQUIRED_GROUPS` (Helm `auth.ldap.adminGroups` / `auth.ldap.requiredGroups`). All default to empty, with organization joining off. Group-derived admin grants retain provider provenance alongside manually granted roles.
+
+Group-created workspace memberships are re-evaluated at the next sign-in with
+that provider: losing the mapped groups removes those memberships. Manual
+memberships remain. Only a groups claim that is present (even an empty one)
+counts: a sign-in whose token, userinfo or assertion carries no groups claim at
+all leaves group memberships and group-granted roles unchanged, so configure
+the provider to send the claim to have removals take effect. Signing in through a linked GitHub identity does not refresh
+OIDC claims. Existing PATs and sessions are not revoked by an IdP group change
+until Optio receives a new assertion. The last enabled deployment admin is
+retained even after losing its admin group; Optio logs a warning and another
+admin must be appointed before that grant can be removed.
+
+Group strings retain embedded spaces (`Domain Users` is one group); comma-separated
+values are supported. Remembered claims are limited to 300 groups per account,
+with bounded name lengths and a warning when claims exceed the bound. Only
+deployment admins may read the deployment-wide group picker directory.

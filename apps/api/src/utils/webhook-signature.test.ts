@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import http from "node:http";
 import Fastify from "fastify";
 import {
@@ -13,6 +13,8 @@ import {
   verifyPagerDutySignature,
   verifySentrySignature,
   verifySharedSecret,
+  triggerSecretDigest,
+  verifyTriggerSecret,
 } from "./webhook-signature.js";
 
 const SECRET = "pd-signing-secret";
@@ -45,6 +47,37 @@ describe("verifyPagerDutySignature", () => {
     expect(verifyPagerDutySignature(Buffer.from(raw.toString() + " "), `v1=${good}`, SECRET)).toBe(
       false,
     );
+  });
+});
+
+describe("verifyTriggerSecret", () => {
+  it("uses independent salts, validates only the original token and rejects malformed records", async () => {
+    const stored = await triggerSecretDigest(SECRET);
+    const other = await triggerSecretDigest(SECRET);
+    expect(stored.algorithm).toBe("scrypt-v1");
+    expect(stored.salt).not.toBe(other.salt);
+    expect(stored.digest).not.toBe(other.digest);
+    expect(await verifyTriggerSecret(SECRET, stored)).toBe(true);
+    expect(await verifyTriggerSecret(stored.digest, stored)).toBe(false);
+    expect(await verifyTriggerSecret(undefined, stored)).toBe(false);
+    for (const bad of [
+      null,
+      SECRET,
+      {},
+      { sha256: 1 },
+      { sha256: "x".repeat(64) },
+      { ...stored, algorithm: "unknown" },
+      { ...stored, salt: "" },
+      { ...stored, digest: "bad" },
+    ]) {
+      expect(await verifyTriggerSecret(SECRET, bad)).toBe(false);
+    }
+  });
+  it("keeps existing one-field legacy records readable until rotation", async () => {
+    const legacy = { sha256: createHash("sha256").update(SECRET).digest("hex") };
+    expect(await verifyTriggerSecret(SECRET, legacy)).toBe(true);
+    expect(await verifyTriggerSecret("different", legacy)).toBe(false);
+    expect(await verifyTriggerSecret(SECRET, { ...legacy, algorithm: "invalid" })).toBe(false);
   });
 });
 
@@ -113,6 +146,9 @@ describe("hmacHex / safeEqualHex", () => {
     expect(safeEqualHex(a, a)).toBe(true);
     expect(safeEqualHex(a, a.slice(1))).toBe(false);
     expect(safeEqualHex("", "")).toBe(false);
+    expect(safeEqualHex("abc", "abc")).toBe(false);
+    expect(safeEqualHex("abxx", "abyy")).toBe(false);
+    expect(safeEqualHex(a, a.toUpperCase())).toBe(true);
   });
 });
 

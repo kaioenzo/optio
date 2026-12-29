@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
 const runDaemon = vi.hoisted(() => vi.fn(async (_opts: unknown) => {}));
-vi.mock("../local/daemon.js", () => ({ runDaemon }));
+vi.mock("../local/supervisor.js", () => ({ runDaemon }));
 
 import { createProgram } from "../program.js";
 
@@ -24,8 +24,8 @@ describe("optio local up", () => {
     runDaemon.mockClear();
   });
 
-  // The commands are module singletons that keep option values between
-  // parses (commander 12): the default case goes first.
+  // The commands are module singletons. Commander 12 kept their option values between parses
+  // (13 and later reset them), so the default case goes first.
   it("passes no extra directories and no name by default", async () => {
     await parse([]);
     expect(runDaemon).toHaveBeenCalledWith(

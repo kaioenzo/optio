@@ -2,6 +2,7 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 import type { ContainerSpec, ExecSession } from "@optio/shared";
 
 import { FakeContainerRuntime } from "./fake.js";
+import { extractScriptExport } from "./fake-tape.mjs";
 import { createRuntime } from "./index.js";
 
 /* ------------------------------------------------------------------ */
@@ -92,6 +93,18 @@ afterEach(() => {
 /* ------------------------------------------------------------------ */
 /* Tests                                                              */
 /* ------------------------------------------------------------------ */
+
+describe("extractScriptExport", () => {
+  it("reads an exported value and one the script keeps out of the environment (export -n)", () => {
+    const script = "export A='it'\\''s'\nexport -n OPTIO_SETUP_FILES='e30='\necho hi";
+    expect(extractScriptExport(script, "A")).toBe("it's");
+    expect(extractScriptExport(script, "OPTIO_SETUP_FILES")).toBe("e30=");
+    expect(extractScriptExport(script, "MISSING")).toBeNull();
+    // The name is matched literally, never as a pattern.
+    expect(extractScriptExport(script, ".")).toBeNull();
+    expect(extractScriptExport(script, "OPTIO_SETUP_FILE.")).toBeNull();
+  });
+});
 
 describe("FakeContainerRuntime", () => {
   /* -------------------------------------------------------------- */
@@ -322,11 +335,11 @@ describe("FakeContainerRuntime", () => {
         "[[mock:pr]]",
         makeSpec({ env: { OPTIO_REPO_URL: "https://github.com/acme/widgets" } }),
       );
-      expect(first.some((l) => l.includes("https://github.com/acme/widgets/pull/1"))).toBe(true);
+      expect(first).toContain("Opened pull request: https://github.com/acme/widgets/pull/1");
 
       // No OPTIO_REPO_URL in the spec env → default mock repo, counter at 2.
       const second = await runAgent(runtime, "[[mock:pr]]");
-      expect(second.some((l) => l.includes("https://github.com/mock/repo/pull/2"))).toBe(true);
+      expect(second).toContain("Opened pull request: https://github.com/mock/repo/pull/2");
     });
   });
 

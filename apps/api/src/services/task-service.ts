@@ -25,6 +25,7 @@ import {
   type WorkSettings,
 } from "@optio/shared";
 import { publishEvent } from "./event-bus.js";
+import { RunPrunedError, isPromptPruned } from "./pruned-run.js";
 import { visibleOwner, type Actor } from "./ownership.js";
 import { repoDefaultBranch } from "./repo-service.js";
 import { logger } from "../logger.js";
@@ -50,6 +51,15 @@ export class StateRaceError extends Error {
   }
 }
 
+/** Caller-supplied task metadata without the run retention's `retention` key. */
+function withoutRetentionMarker(
+  metadata: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (!metadata || !Object.hasOwn(metadata, "retention")) return metadata;
+  const { retention: _retention, ...rest } = metadata;
+  return rest;
+}
+
 export async function createTask(
   input: CreateTaskInput & {
     id?: string;
@@ -62,6 +72,9 @@ export async function createTask(
     podSecrets?: string[] | null;
     /** What it changes about the repo's agent environment; null = the repo's. */
     settings?: WorkSettings | null;
+    /** When / by whom a person confirmed `autoMerge: true` (shared work/auto-merge.ts). */
+    autoMergeConfirmedAt?: Date | null;
+    autoMergeConfirmedBy?: string | null;
   },
 ) {
   if (input.id) {
@@ -82,7 +95,9 @@ export async function createTask(
       agentType: input.agentType,
       ticketSource: input.ticketSource,
       ticketExternalId: input.ticketExternalId,
-      metadata: input.metadata,
+      // `retention` is the run retention's own marker (services/pruned-run.ts):
+      // never taken from a caller, who could otherwise lock their own task.
+      metadata: withoutRetentionMarker(input.metadata),
       maxRetries: input.maxRetries ?? 3,
       priority: input.priority ?? 100,
       createdBy: input.createdBy ?? undefined,
@@ -97,6 +112,10 @@ export async function createTask(
       settings: input.settings ?? null,
       autoResume: input.autoResume ?? null,
       autoMerge: input.autoMerge ?? null,
+      // Kept only with merging on (the reconciler reads it while the
+      // deployment's merge confirmation is on).
+      autoMergeConfirmedAt: input.autoMerge === true ? (input.autoMergeConfirmedAt ?? null) : null,
+      autoMergeConfirmedBy: input.autoMerge === true ? (input.autoMergeConfirmedBy ?? null) : null,
       workId: input.workId ?? null,
     })
     .returning();
@@ -154,6 +173,8 @@ export async function submitTask(
     ownerUserId?: string | null;
     podSecrets?: string[] | null;
     settings?: WorkSettings | null;
+    autoMergeConfirmedAt?: Date | null;
+    autoMergeConfirmedBy?: string | null;
     dependsOn?: string[];
   },
   userId?: string,
@@ -432,6 +453,9 @@ export async function claimTransitionIn(
 
 type WrittenTransition = Awaited<ReturnType<typeof writeTransition>>;
 
+/** The run retention hasn't cleared this task's prompt (services/pruned-run.ts). */
+const notPruned = sql`(${tasks.metadata} -> 'retention' ->> 'prunedAt') IS NULL`;
+
 /** The read, validation, CAS update and event row of a transition. */
 async function writeTransition(
   exec: TransitionExecutor,
@@ -446,6 +470,13 @@ async function writeTransition(
 
   const currentState = task.state as TaskState;
   transition(currentState, toState); // throws if invalid
+  // Back to queued runs the agent on the task's prompt: one the run retention
+  // removed would run nothing (services/pruned-run.ts). Every way back —
+  // retry, resume, force-restart, a chat message, bulk retry, Slack, the
+  // controller, the PR panel, the reconciler — comes through here.
+  if (toState === TaskState.QUEUED && isPromptPruned(task)) {
+    throw new RunPrunedError(currentState, toState);
+  }
 
   const updateFields: Record<string, unknown> = {
     state: toState,
@@ -476,7 +507,13 @@ async function writeTransition(
   // A task with an open PR is not completed, but it must not look failed.
   if (toState === TaskState.COMPLETED || toState === TaskState.PR_OPENED) {
     updateFields.errorMessage = null;
-    updateFields.resultSummary = null;
+    // Retain only the system's delivery outcome on a successful review.
+    // The agent's own summary cannot establish whether it posted.
+    updateFields.resultSummary =
+      toState === TaskState.COMPLETED &&
+      (trigger === "review_posted" || trigger === "review_delivery_unconfirmed")
+        ? (message ?? null)
+        : null;
   }
   // Store the reason when a task needs attention so the UI can display it
   if (toState === TaskState.NEEDS_ATTENTION) {
@@ -492,11 +529,19 @@ async function writeTransition(
   }
 
   // Atomic conditional update — only succeeds if state hasn't changed since we read it
+  // (and, back to queued, if the run retention hasn't cleared the prompt since:
+  // its sweep may mark the row between our read and this write).
   const update = (extra: Record<string, unknown> = {}) =>
     exec
       .update(tasks)
       .set({ ...updateFields, ...extra })
-      .where(and(eq(tasks.id, id), eq(tasks.state, currentState as any)))
+      .where(
+        and(
+          eq(tasks.id, id),
+          eq(tasks.state, currentState as any),
+          toState === TaskState.QUEUED ? notPruned : undefined,
+        ),
+      )
       .returning();
   // Back to queued is a new attempt (docs/plans/scale-out.md §2): no agent
   // started, nothing consumed, nobody attached — and the last attempt's
@@ -519,8 +564,15 @@ async function writeTransition(
   }
 
   if (updated.length === 0) {
-    // Another worker changed the state between our read and write
-    const [fresh] = await exec.select({ state: tasks.state }).from(tasks).where(eq(tasks.id, id));
+    // Another worker changed the state between our read and write, or the
+    // run retention cleared the prompt meanwhile.
+    const [fresh] = await exec
+      .select({ state: tasks.state, metadata: tasks.metadata })
+      .from(tasks)
+      .where(eq(tasks.id, id));
+    if (toState === TaskState.QUEUED && fresh && isPromptPruned(fresh)) {
+      throw new RunPrunedError(fresh.state as TaskState, toState);
+    }
     throw new StateRaceError(currentState, toState, fresh?.state as TaskState);
   }
 
@@ -567,14 +619,25 @@ async function announceTransition(written: WrittenTransition) {
   });
 
   if (closesLinkedIssue(task, toState) && task.ticketExternalId) {
-    closeIssue(task.repoUrl, task.ticketExternalId, task.prUrl).catch((err) =>
+    closeIssue(task.repoUrl, task.ticketExternalId, task.prUrl, task.workspaceId).catch((err) =>
       logger.warn({ err, taskId: id }, "Failed to close linked issue"),
     );
   }
   if (releasesLinkedIssue(task, toState) && task.ticketExternalId) {
-    releaseIssue(task.repoUrl, task.ticketExternalId, task.ticketSource!).catch((err) =>
-      logger.warn({ err, taskId: id }, "Failed to take the trigger label off the linked issue"),
+    releaseIssue(task.repoUrl, task.ticketExternalId, task.ticketSource!, task.workspaceId).catch(
+      (err) =>
+        logger.warn({ err, taskId: id }, "Failed to take the trigger label off the linked issue"),
     );
+  }
+
+  // The ticket round trip: the ticket hears how its work goes (ticket-writeback.ts;
+  // nothing unless the provider's round trip is on).
+  if (task.ticketSource && task.ticketExternalId) {
+    import("./ticket-writeback.js")
+      .then(({ onTicketWorkTransition }) =>
+        onTicketWorkTransition({ taskId: id, toState, trigger, at: updatedTask.updatedAt }),
+      )
+      .catch((err) => logger.warn({ err, taskId: id }, "Failed to write back to the ticket"));
   }
 
   // Dispatch webhook notifications for relevant state changes
@@ -615,6 +678,11 @@ async function announceTransition(written: WrittenTransition) {
   import("./glance-service.js")
     .then(({ onTaskTransition }) => onTaskTransition(updated[0], toState))
     .catch((err) => logger.warn({ err, taskId: id }, "Failed to send native push notification"));
+
+  // The result of work an @-mention started goes back to its thread (services/gitlab-bot/).
+  import("./gitlab-bot/outcome.js")
+    .then(({ onMentionedTaskTransition }) => onMentionedTaskTransition(id, toState))
+    .catch((err) => logger.warn({ err, taskId: id }, "Failed to post the run's result"));
 
   // Handle task dependency graph: unblock dependents on completion, cascade on failure
   if (toState === TaskState.COMPLETED) {
@@ -706,7 +774,12 @@ export function releasesLinkedIssue(
   return toState === TaskState.CANCELLED && isRepoIssue && !!task.ticketExternalId;
 }
 
-async function releaseIssue(repoUrl: string, issueNumber: string, source: string) {
+async function releaseIssue(
+  repoUrl: string,
+  issueNumber: string,
+  source: string,
+  workspaceId: string | null,
+) {
   const providers = await db
     .select({ config: ticketProviders.config })
     .from(ticketProviders)
@@ -717,16 +790,24 @@ async function releaseIssue(repoUrl: string, issueNumber: string, source: string
   if (labels.size === 0) labels.add(DEFAULT_TICKET_LABEL);
 
   const { getGitPlatformForRepo } = await import("./git-token-service.js");
-  const { platform, ri } = await getGitPlatformForRepo(repoUrl, { server: true });
+  const { platform, ri } = await getGitPlatformForRepo(repoUrl, { server: true, workspaceId });
   for (const label of labels) {
     await platform.removeLabelFromIssue(ri, parseInt(issueNumber, 10), label);
   }
   logger.info({ repoUrl, issueNumber, labels: [...labels] }, "Released linked issue");
 }
 
-async function closeIssue(repoUrl: string, issueNumber: string, prUrl?: string | null) {
+async function closeIssue(
+  repoUrl: string,
+  issueNumber: string,
+  prUrl?: string | null,
+  workspaceId?: string | null,
+) {
   const { getGitPlatformForRepo } = await import("./git-token-service.js");
-  const { platform, ri } = await getGitPlatformForRepo(repoUrl, { server: true });
+  const { platform, ri } = await getGitPlatformForRepo(repoUrl, {
+    server: true,
+    workspaceId: workspaceId ?? null,
+  });
 
   // Post completion comment
   const comment = prUrl
@@ -859,6 +940,8 @@ export async function getTaskLogs(
 export async function forceRedoTask(id: string) {
   const task = await getTask(id);
   if (!task) throw new Error(`Task not found: ${id}`);
+  // Redo runs the prompt again: one the run retention removed would run nothing.
+  if (isPromptPruned(task)) throw new RunPrunedError(task.state as TaskState);
 
   // A local task's previous attempt may still be running in its terminal.
   if (task.localTerminalId) {
@@ -878,7 +961,7 @@ export async function forceRedoTask(id: string) {
       tx,
       { kind: "work-run", id },
       async (fresh) => {
-        await tx
+        const redone = await tx
           .update(tasks)
           .set({
             state: TaskState.QUEUED,
@@ -899,7 +982,10 @@ export async function forceRedoTask(id: string) {
             ...fresh,
             updatedAt: new Date(),
           })
-          .where(eq(tasks.id, id));
+          .where(and(eq(tasks.id, id), notPruned))
+          .returning({ id: tasks.id });
+        // The run retention cleared the prompt since we read it: roll back.
+        if (redone.length === 0) throw new RunPrunedError(fromState);
         return true;
       },
     );

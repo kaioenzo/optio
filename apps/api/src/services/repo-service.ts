@@ -1,6 +1,6 @@
 import { eq, and, isNull } from "drizzle-orm";
 import { db } from "../db/client.js";
-import { repos, workspaces } from "../db/schema.js";
+import { repos, users, workspaces } from "../db/schema.js";
 import { encrypt, decrypt, ALG_AES_256_GCM_V1 } from "./secret-service.js";
 import { normalizeRepoUrl, resolveRepoPlatform, type GitPlatformType } from "@optio/shared";
 
@@ -15,8 +15,12 @@ export interface RepoRecord {
   imagePreset: string | null;
   extraPackages: string | null;
   setupCommands: string | null;
+  worktreeSetup: typeof repos.$inferSelect.worktreeSetup;
   customDockerfile: string | null;
   autoMerge: boolean;
+  /** When / by whom "merge automatically" was confirmed (shared work/auto-merge.ts). */
+  autoMergeConfirmedAt?: Date | null;
+  autoMergeConfirmedBy?: string | null;
   cautiousMode: boolean;
   defaultAgentType: string;
   promptTemplateOverride: string | null;
@@ -40,9 +44,13 @@ export interface RepoRecord {
   maxConcurrentTasks: number;
   maxPodInstances: number;
   maxAgentsPerPod: number;
+  /** "repo" | "run"; null = the deployment's default (pod-isolation.ts). */
+  podScope: "repo" | "run" | null;
   reviewEnabled: boolean;
   reviewTrigger: string | null;
   reviewPromptTemplate: string | null;
+  /** "thorough" | "light"; null = the workspace's (review-defaults.ts). */
+  reviewDepth?: string | null;
   testCommand: string | null;
   reviewAgentType: string | null;
   reviewModel: string | null;
@@ -114,7 +122,7 @@ export async function getRepo(id: string): Promise<RepoRecord | null> {
   return decryptRepoRow(repo);
 }
 
-async function getDefaultWorkspaceId(): Promise<string | null> {
+export async function getDefaultWorkspaceId(): Promise<string | null> {
   const [ws] = await db
     .select({ id: workspaces.id })
     .from(workspaces)
@@ -149,6 +157,20 @@ export async function getRepoByUrl(
     .where(and(...conditions));
   if (!repo) return null;
   return decryptRepoRow(repo);
+}
+
+/**
+ * The repo row for a URL when exactly one workspace registered it. Only for
+ * a deployment-wide ticket provider (one with no workspace of its own), whose
+ * tickets follow the repo; a provider with a workspace reads that
+ * workspace's row (`getRepoByUrl(url, workspaceId)`).
+ */
+export async function getUniqueRepoByUrl(repoUrl: string): Promise<RepoRecord | null> {
+  const matches = await db
+    .select()
+    .from(repos)
+    .where(eq(repos.repoUrl, normalizeRepoUrl(repoUrl)));
+  return matches.length === 1 ? decryptRepoRow(matches[0]) : null;
 }
 
 export async function createRepo(data: {
@@ -190,14 +212,29 @@ export async function createRepo(data: {
   return decryptRepoRow(repo);
 }
 
+/** The name the repo page shows for who confirmed automatic merging; null when unknown. */
+export async function autoMergeConfirmerName(
+  userId: string | null | undefined,
+): Promise<string | null> {
+  if (!userId) return null;
+  const [row] = await db
+    .select({ displayName: users.displayName, email: users.email })
+    .from(users)
+    .where(eq(users.id, userId));
+  return row ? row.displayName || row.email : null;
+}
+
 export async function updateRepo(
   id: string,
   data: {
     imagePreset?: string;
     extraPackages?: string;
     setupCommands?: string;
+    worktreeSetup?: RepoRecord["worktreeSetup"];
     customDockerfile?: string | null;
     autoMerge?: boolean;
+    autoMergeConfirmedAt?: Date | null;
+    autoMergeConfirmedBy?: string | null;
     defaultAgentType?: string;
     promptTemplateOverride?: string | null;
     defaultBranch?: string;
@@ -214,9 +251,11 @@ export async function updateRepo(
     maxConcurrentTasks?: number;
     maxPodInstances?: number;
     maxAgentsPerPod?: number;
+    podScope?: "repo" | "run" | null;
     reviewEnabled?: boolean;
     reviewTrigger?: string;
     reviewPromptTemplate?: string | null;
+    reviewDepth?: "thorough" | "light" | null;
     testCommand?: string;
     reviewAgentType?: string | null;
     reviewModel?: string | null;
@@ -247,6 +286,13 @@ export async function updateRepo(
   // Extract slackWebhookUrl for encryption; pass everything else through
   const { slackWebhookUrl, ...restData } = data;
   const setData: Record<string, unknown> = { ...restData, updatedAt: new Date() };
+  // Merging off clears its confirmation (shared work/auto-merge.ts), so
+  // turning it on again (by any writer, the config apply included) needs a
+  // new one.
+  if (restData.autoMerge === false) {
+    setData.autoMergeConfirmedAt = null;
+    setData.autoMergeConfirmedBy = null;
+  }
 
   if (slackWebhookUrl !== undefined) {
     if (slackWebhookUrl === null) {

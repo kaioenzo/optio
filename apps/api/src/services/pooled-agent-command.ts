@@ -1,8 +1,17 @@
+import { observeSubagents } from "../utils/subagent-observer.js";
 import { shellQuote } from "@optio/shared";
-import { OPENCODE_AUTO_APPROVE_FLAG, opencodeHeadlessEnabled } from "@optio/agent-adapters";
+import {
+  checkCodexAuthMode,
+  OPENCODE_AUTO_APPROVE_FLAG,
+  opencodeHeadlessEnabled,
+} from "@optio/agent-adapters";
 import { piCommand } from "../utils/pi-command.js";
 import { agyCommand } from "../utils/agy-command.js";
-import { EXPORT_CODEX_HOME, LINK_CODEX_CHATGPT_LOGIN } from "../utils/codex-config.js";
+import {
+  EXPORT_CODEX_API_KEY,
+  EXPORT_CODEX_HOME,
+  LINK_CODEX_CHATGPT_LOGIN,
+} from "../utils/codex-config.js";
 import {
   copilotMcpConfigFlag,
   EXPORT_GEMINI_HOME,
@@ -60,6 +69,7 @@ export function buildPooledAgentCommand(
       return [
         ...authSetup,
         `echo "[optio] Running ${label} (Claude Code)..."`,
+        observeSubagents("claude"),
         `claude --print \\`,
         `  --dangerously-skip-permissions \\`,
         `  --input-format stream-json \\`,
@@ -70,19 +80,17 @@ export function buildPooledAgentCommand(
       ];
     }
     case "codex": {
-      // A Codex app-server credential: the CLI signs in through it instead of a key.
-      const appServerFlag =
-        env.OPTIO_CODEX_AUTH_MODE === "app-server" && env.OPTIO_CODEX_APP_SERVER_URL
-          ? ` --app-server ${q(env.OPTIO_CODEX_APP_SERVER_URL)}`
-          : "";
+      checkCodexAuthMode(env.OPTIO_CODEX_AUTH_MODE);
       return [
         `echo "[optio] Running ${label} (Codex)..."`,
+        observeSubagents("codex"),
+        ...EXPORT_CODEX_API_KEY,
         ...EXPORT_CODEX_HOME,
         ...LINK_CODEX_CHATGPT_LOGIN,
         // The pod is the sandbox; `--full-auto` is gone from recent Codex
         // releases. Codex reads a non-TTY stdin to EOF before its first model
         // call, and the run's stdin stays open for messages: give it none.
-        `codex exec --dangerously-bypass-approvals-and-sandbox${codexModelFlags(env)}${appServerFlag} "$OPTIO_PROMPT" --json </dev/null`,
+        `codex exec --dangerously-bypass-approvals-and-sandbox${codexModelFlags(env)} "$OPTIO_PROMPT" --json </dev/null`,
       ];
     }
     case "copilot": {

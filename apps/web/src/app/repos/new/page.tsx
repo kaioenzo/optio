@@ -7,6 +7,7 @@ import { usePageTitle } from "@/hooks/use-page-title";
 import { api } from "@/lib/api-client";
 import { NumberInput } from "@/components/number-input";
 import { toast } from "sonner";
+import { useAutoMergeConfirm } from "@/components/ui/auto-merge-confirm";
 import { PRESET_IMAGES, type PresetImageId } from "@optio/shared";
 import {
   Loader2,
@@ -25,6 +26,7 @@ import type { AgentType } from "@optio/shared";
 import { PageHeader } from "@/components/page-header";
 import { SectionCard } from "@/components/ui/section-card";
 import { Segmented } from "@/components/ui/segmented";
+import { RepoSetupFields, type WorktreeSetup } from "@/components/repo-setup-fields";
 import { Disclosure } from "@/components/ui/disclosure";
 import { AgentChoice, ReviewAgentChoice } from "@/components/agent-choice";
 import {
@@ -94,6 +96,7 @@ export default function NewRepoPage() {
   const [imagePreset, setImagePreset] = useState("base");
   const [extraPackages, setExtraPackages] = useState("");
   const [setupCommands, setSetupCommands] = useState("");
+  const [worktreeSetup, setWorktreeSetup] = useState<WorktreeSetup | null>(null);
   const [showAdvanced, setShowAdvanced] = useState(false);
 
   // Step 3: Agent
@@ -111,6 +114,8 @@ export default function NewRepoPage() {
   const [testCommand, setTestCommand] = useState("");
   const [autoResume, setAutoResume] = useState(false);
   const [autoMerge, setAutoMerge] = useState(false);
+  // "Merge automatically?" accepted (when the deployment asks for it).
+  const [autoMergeConfirmed, setAutoMergeConfirmed] = useState(false);
 
   // Creating
   const [creating, setCreating] = useState(false);
@@ -167,6 +172,7 @@ export default function NewRepoPage() {
         imagePreset,
         extraPackages: extraPackages || undefined,
         setupCommands: setupCommands || undefined,
+        worktreeSetup: worktreeSetup?.commands.trim() ? worktreeSetup : null,
         ...repoAgentPatch(agentType, agentValues),
         maxTurnsCoding,
         maxConcurrentTasks,
@@ -177,12 +183,16 @@ export default function NewRepoPage() {
         reviewModel: reviewModel || undefined,
         autoResume,
         autoMerge,
+        ...(autoMerge && autoMergeConfirmed ? { autoMergeConfirmed: true } : {}),
       });
 
       toast.success(`${fullName} added successfully`);
       router.push(`/repos/${repoId}`);
-    } catch {
-      toast.error("Failed to create repository");
+    } catch (err) {
+      // The API says why (e.g. the shared git token isn't allowed for this repo).
+      toast.error("Failed to create repository", {
+        description: err instanceof Error ? err.message : undefined,
+      });
     } finally {
       setCreating(false);
     }
@@ -301,6 +311,8 @@ export default function NewRepoPage() {
               setExtraPackages={setExtraPackages}
               setupCommands={setupCommands}
               setSetupCommands={setSetupCommands}
+              worktreeSetup={worktreeSetup}
+              setWorktreeSetup={setWorktreeSetup}
               showAdvanced={showAdvanced}
               setShowAdvanced={setShowAdvanced}
               inputClass={inputClass}
@@ -336,7 +348,10 @@ export default function NewRepoPage() {
               autoResume={autoResume}
               setAutoResume={setAutoResume}
               autoMerge={autoMerge}
-              setAutoMerge={setAutoMerge}
+              setAutoMerge={(on, confirmed) => {
+                setAutoMerge(on);
+                setAutoMergeConfirmed(confirmed);
+              }}
               inputClass={inputClass}
             />
           )}
@@ -507,6 +522,8 @@ function ImageStep({
   setExtraPackages,
   setupCommands,
   setSetupCommands,
+  worktreeSetup,
+  setWorktreeSetup,
   showAdvanced,
   setShowAdvanced,
   inputClass,
@@ -517,6 +534,8 @@ function ImageStep({
   setExtraPackages: (v: string) => void;
   setupCommands: string;
   setSetupCommands: (v: string) => void;
+  worktreeSetup: WorktreeSetup | null;
+  setWorktreeSetup: (v: WorktreeSetup | null) => void;
   showAdvanced: boolean;
   setShowAdvanced: (v: boolean) => void;
   inputClass: string;
@@ -576,20 +595,12 @@ function ImageStep({
         onToggle={() => setShowAdvanced(!showAdvanced)}
         label="Setup commands"
       >
-        <div>
-          <label className="block text-xs text-text-muted mb-1">Setup commands</label>
-          <p className="text-[10px] text-text-muted/60 mb-1.5">
-            Shell commands run inside the pod after cloning. Use this to install dependencies, build
-            tools, or configure the environment.
-          </p>
-          <textarea
-            value={setupCommands}
-            onChange={(e) => setSetupCommands(e.target.value)}
-            rows={4}
-            placeholder={"npm install\nnpx playwright install --with-deps\ncargo build"}
-            className={fieldClass({ className: "text-xs font-mono resize-y leading-relaxed" })}
-          />
-        </div>
+        <RepoSetupFields
+          setupCommands={setupCommands}
+          setSetupCommands={setSetupCommands}
+          worktreeSetup={worktreeSetup}
+          setWorktreeSetup={setWorktreeSetup}
+        />
       </Disclosure>
     </SectionCard>
   );
@@ -702,9 +713,10 @@ function ReviewStep({
   autoResume: boolean;
   setAutoResume: (v: boolean) => void;
   autoMerge: boolean;
-  setAutoMerge: (v: boolean) => void;
+  setAutoMerge: (on: boolean, confirmed: boolean) => void;
   inputClass: string;
 }) {
+  const mergeConfirm = useAutoMergeConfirm(setAutoMerge);
   return (
     <SectionCard
       step={4}
@@ -797,11 +809,12 @@ function ReviewStep({
           <input
             type="checkbox"
             checked={autoMerge}
-            onChange={(e) => setAutoMerge(e.target.checked)}
+            onChange={(e) => mergeConfirm.request(e.target.checked)}
             className="w-4 h-4 rounded"
           />
           <span className="text-sm">Auto-merge PR when checks pass and review completes</span>
         </label>
+        {mergeConfirm.dialog}
       </div>
     </SectionCard>
   );

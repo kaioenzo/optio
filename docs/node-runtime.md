@@ -1,22 +1,20 @@
 # Node.js runtime
 
-Optio development, CI, and release images use Node.js **26.12.1**. The developer
+Optio development, CI, and release images use Node.js **26.15.1**. The developer
 version is in `.node-version`; CI reads that file. Install the matching pnpm with
 `npm install -g pnpm@10.34.8` (also pinned in `package.json`). Node 26 no longer
 ships Corepack.
 
 The API, web, MCP build stages, and agent runtime use the same digest-pinned
-`node:26.12.1-bookworm-slim` multi-platform image. Ubuntu-based agent images copy
+`node:26.15.1-bookworm-slim` multi-platform image. Ubuntu-based agent images copy
 Node and npm from that image and install their shared-library dependencies.
 This avoids a floating NodeSource package supplying a different patch version.
 The base agent explicitly installs Corepack 0.36.0 to preserve project-aware
 pnpm and Yarn selection for repository tooling.
 
-Node 26.12.1 includes the October 2026 security fixes, including the Brotli
-decoder fix for CVE-2026-111497. See the
-[official release notes](https://nodejs.org/en/blog/release/v26.12.1).
+The root package requires Node.js 26.15.1 or later in the 26.x line.
 Upgrading requires rebuilding the service and agent images and replacing running
-pods; changing source configuration alone does not patch existing containers.
+pods. Changing source configuration alone does not patch existing containers.
 
 This release updates compatible dependency patch/minor versions. Next.js stays
 on the latest 15.x patch, TypeScript on 5.x, and Vitest on 3.x. OpenTelemetry stays on its existing major family, with its API held at 1.9.1
@@ -25,7 +23,8 @@ workaround pins remain unchanged. Major framework, schema, queue, and SDK migrat
 separate review.
 
 When updating Node again, refresh `.node-version`, the root engine requirement,
-all five Dockerfiles that name the Node image, Node type definitions, this
+all five Dockerfiles that name the Node image, the offline kit's Node image and
+tarball pins (`scripts/offline/make-kit.sh`), Node type definitions, this
 document, and the contributor prerequisites. Resolve the multi-platform digest
 from the official Docker registry and run the release checks on the new runtime.
 

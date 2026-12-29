@@ -1,10 +1,19 @@
+import { observeSubagents } from "../utils/subagent-observer.js";
 import { workTraceability } from "../services/work-traceability.js";
 import { piCommand } from "../utils/pi-command.js";
-import { opencodeProviderSecrets, piProviderSecrets } from "../services/provider-secrets.js";
-import { BUDGET_RETRY_MS, runBudgetHold } from "../services/usage-budget-service.js";
+import { repoRunSecrets } from "../services/repo-run-secrets.js";
+import { piProviderSecrets } from "../services/pi-provider-secrets.js";
+import {
+  BUDGET_RETRY_MS,
+  runBudgetHold,
+  admissionHoldMessage,
+} from "../services/usage-budget-service.js";
+import { getAgentWorkPause, pauseMessage } from "../services/agent-work-pause.js";
 import { workCredentialProfile } from "../services/pod-isolation.js";
 import {
   credentialRuntime,
+  claudeDefaultAuthMode,
+  codexDefaultAuthMode,
   resolveCredentialForWork,
 } from "../services/agent-credential-service.js";
 import { Worker, Queue } from "bullmq";
@@ -27,8 +36,11 @@ import {
   shellQuote,
   describeError,
   stripNul,
+  effectiveAutoMerge,
 } from "@optio/shared";
+import { mergeConfirmationRequired } from "../services/deployment-settings.js";
 import {
+  checkCodexAuthMode,
   getAdapter,
   OPENCODE_AUTO_APPROVE_FLAG,
   opencodeHeadlessEnabled,
@@ -40,13 +52,16 @@ import { db } from "../db/client.js";
 import { tasks, workRuns } from "../db/schema.js";
 import { eq, sql, and } from "drizzle-orm";
 import * as taskService from "../services/task-service.js";
+import { PROMPT_PRUNED_MESSAGE, isPromptPruned } from "../services/pruned-run.js";
 import * as repoPool from "../services/repo-pool-service.js";
+import { trustedWorktreeSetup } from "../services/task-worktree-setup.js";
 import { publishEvent } from "../services/event-bus.js";
 import {
   resolveSecretsForTask,
   resolvePodSecrets,
   retrieveSecretWithFallback,
 } from "../services/secret-service.js";
+import { registerRunSecrets, runSecretValues } from "../services/log-redaction.js";
 import { getPromptTemplate } from "../services/prompt-template-service.js";
 import { podProviderRuntime, resolveProviderForWork } from "../services/model-provider-service.js";
 import * as podPool from "../services/agent-pod-pool.js";
@@ -93,7 +108,11 @@ import {
   buildAgentEnvironment,
   connectionShellEnv,
 } from "../services/agent-environment-service.js";
-import { EXPORT_CODEX_HOME, LINK_CODEX_CHATGPT_LOGIN } from "../utils/codex-config.js";
+import {
+  EXPORT_CODEX_API_KEY,
+  EXPORT_CODEX_HOME,
+  LINK_CODEX_CHATGPT_LOGIN,
+} from "../utils/codex-config.js";
 import { agyCommand } from "../utils/agy-command.js";
 import {
   copilotMcpConfigFlag,
@@ -101,7 +120,17 @@ import {
   EXPORT_OPENCODE_CONFIG,
   runHome,
 } from "../utils/harness-config.js";
-import { applyGitAccess, requiredGitTokenSecret } from "../services/git-access-env.js";
+import {
+  applyGitAccess,
+  requiredGitTokenSecret,
+  resolveGitTokenSecret,
+} from "../services/git-access-env.js";
+import {
+  beginReviewProof,
+  reviewDelivered,
+  type ReviewProof,
+} from "../services/review-delivery.js";
+import { attributeRunCredentials } from "../services/run-credentials.js";
 import { activityFlusher } from "../services/activity-flush.js";
 import { TASK_CLAIM_KEY, withClaimLock } from "../services/claim-lock.js";
 
@@ -124,13 +153,15 @@ export function startTaskWorker() {
         resumeSessionId,
         resumePrompt,
         restartFromBranch,
-        reviewOverride,
+        reuseWorktree,
+        reviewOverride: queuedReview,
         provisioningRetryCount = 0,
       } = job.data as {
         taskId: string;
         resumeSessionId?: string;
         resumePrompt?: string;
         restartFromBranch?: boolean;
+        reuseWorktree?: boolean;
         provisioningRetryCount?: number;
         reviewOverride?: {
           renderedPrompt: string;
@@ -138,6 +169,8 @@ export function startTaskWorker() {
           taskFilePath: string;
           claudeModel?: string;
           model?: string;
+          /** A light review's turn budget (review-defaults.ts); wins over the repo's. */
+          maxTurnsReview?: number;
         };
       };
       const log = logger.child({ taskId, jobId: job.id });
@@ -145,8 +178,9 @@ export function startTaskWorker() {
       // This job's hold on the run, from the claim on (run-attachment.ts);
       // the finally lets go of it through `endRunJob`.
       let hold: AttachmentHold | null = null;
-      // The pod slot the run holds once its agent started; given back when
-      // the run ends here. A run this job detached from keeps it for the
+      // The pod slot the run holds from the moment its pod is picked (taken
+      // with the pick, so runs picking at once never share one free slot);
+      // given back when the run ends here. A run this job detached from keeps it for the
       // instance that finishes it.
       let slotHeld = false;
       let ended: RunEnd | null = null;
@@ -161,6 +195,21 @@ export function startTaskWorker() {
         const currentTask = await taskService.getTask(taskId);
         if (!currentTask || currentTask.state !== "queued") {
           log.info({ state: currentTask?.state }, "Skipping — task is not in queued state");
+          return;
+        }
+
+        // A task whose prompt the run retention removed never starts an agent
+        // (services/pruned-run.ts): transitionTask refuses to queue one, so
+        // reaching here means a write that went around it. Fail it, saying why.
+        if (isPromptPruned(currentTask)) {
+          log.warn("Prompt removed by the run retention: failing instead of running");
+          await taskService.transitionTask(
+            taskId,
+            TaskState.FAILED,
+            "prompt_pruned",
+            PROMPT_PRUNED_MESSAGE,
+          );
+          await taskService.updateTaskResult(taskId, undefined, PROMPT_PRUNED_MESSAGE);
           return;
         }
 
@@ -183,9 +232,7 @@ export function startTaskWorker() {
         await db
           .update(tasks)
           .set({ errorMessage: null })
-          .where(
-            and(eq(tasks.id, taskId), sql`${tasks.errorMessage} LIKE 'Usage budget reached:%'`),
-          );
+          .where(and(eq(tasks.id, taskId), admissionHoldMessage(tasks.errorMessage)));
 
         // ── Dependency check ──────────────────────────────────────────
         // If this task has unsatisfied dependencies, re-queue with a delay.
@@ -339,34 +386,34 @@ export function startTaskWorker() {
         const task = await taskService.getTask(taskId);
         if (!task) throw new Error(`Task not found: ${taskId}`);
 
+        // Recovery, retry and redo may enqueue just the task ID. A review
+        // must never fall through to the repo's coding or planning prompt.
+        let reviewOverride = queuedReview;
+        if (task.taskType === "review" && !reviewOverride) {
+          const { restoreReviewOverride } = await import("../services/review-service.js");
+          reviewOverride = await restoreReviewOverride(task);
+        }
+
+        const isReviewTask = !!reviewOverride || task.taskType === "review";
+
         // Get agent adapter and build config
         const adapter = getAdapter(task.agentType);
         // Personal work runs with its owner's secrets; organization work never
         // sees anyone's (see services/work-ownership.ts).
         const runOwnerUserId = task.ownerUserId ?? null;
-        const claudeAuthMode =
-          ((await retrieveSecretWithFallback(
-            "CLAUDE_AUTH_MODE",
-            "global",
-            taskWorkspaceId,
-            runOwnerUserId,
-          ).catch(() => null)) as any) ?? "api-key";
-        const codexAuthMode =
-          ((await retrieveSecretWithFallback(
-            "CODEX_AUTH_MODE",
-            "global",
-            taskWorkspaceId,
-            runOwnerUserId,
-          ).catch(() => null)) as any) ?? "api-key";
-        const codexAppServerUrl =
-          codexAuthMode === "app-server"
-            ? (((await retrieveSecretWithFallback(
-                "CODEX_APP_SERVER_URL",
-                "global",
-                taskWorkspaceId,
-                runOwnerUserId,
-              ).catch(() => null)) as any) ?? undefined)
-            : undefined;
+        // Record which credentials this run is given (run-credentials.ts).
+        attributeRunCredentials({
+          kind: "task",
+          id: task.id,
+          workspaceId: task.workspaceId ?? null,
+          userId: runOwnerUserId,
+          repoUrl: task.repoUrl,
+        });
+        const claudeAuthMode = await claudeDefaultAuthMode(
+          task.agentType,
+          taskWorkspaceId,
+          runOwnerUserId,
+        );
         const geminiAuthMode =
           ((await retrieveSecretWithFallback(
             "GEMINI_AUTH_MODE",
@@ -439,7 +486,7 @@ export function startTaskWorker() {
 
         // Enable planning mode for fresh runs (not resumed) when repo has it enabled
         const isPlanningRun =
-          !!repoConfig?.planningModeEnabled && !resumeSessionId && !reviewOverride;
+          !!repoConfig?.planningModeEnabled && !resumeSessionId && !isReviewTask;
 
         // Draft PRs when the repo or the task's own settings ask for them.
         const cautious = task.settings?.cautiousMode === true || !!promptConfig.cautiousMode;
@@ -451,8 +498,16 @@ export function startTaskWorker() {
           TASK_TITLE: shellSafeTitle(task.title),
           REPO_NAME: repoName,
           // The task's own follow-through wins over the repo's; cautious mode
-          // (draft PRs) never merges.
-          AUTO_MERGE: String(cautious ? false : (task.autoMerge ?? promptConfig.autoMerge)),
+          // (draft PRs) never merges, and with the deployment's merge
+          // confirmation on neither does a setting nobody confirmed, so the
+          // prompt doesn't promise it (shared work/auto-merge.ts).
+          AUTO_MERGE: String(
+            cautious
+              ? false
+              : (await mergeConfirmationRequired())
+                ? effectiveAutoMerge(task, repoConfig, true).autoMergeConfirmed
+                : (task.autoMerge ?? promptConfig.autoMerge),
+          ),
           DRAFT_PR: String(cautious),
           ISSUE_NUMBER: task.ticketExternalId ?? "",
           GIT_PLATFORM_GITLAB: isGitLab ? "true" : "",
@@ -472,7 +527,10 @@ export function startTaskWorker() {
         });
 
         // Apply review overrides if this is a review task
-        const finalRenderedPrompt = reviewOverride?.renderedPrompt ?? renderedPrompt;
+        // A manual review has its own instructions, with or without a parent PR.
+        const finalRenderedPrompt =
+          reviewOverride?.renderedPrompt ??
+          (isReviewTask ? `Review the following request.\n\n${task.prompt}` : renderedPrompt);
         const finalTaskFileContent = reviewOverride?.taskFileContent ?? taskFileContent;
         const finalTaskFilePath = reviewOverride?.taskFilePath ?? taskFilePath;
         // Per-run agent options (the New session form's Who parameters) win
@@ -513,6 +571,23 @@ export function startTaskWorker() {
         if (providerRow) log.info({ provider: providerRow.name }, "Using model provider");
         const opencodeBaseUrl = opt("opencodeBaseUrl") ?? opencodeDefaultBaseUrl;
 
+        // A saved Codex credential is an explicit choice, even if the old
+        // deployment default used app-server. Resolve it again at execution.
+        const codexPick =
+          task.agentType === "codex" && !providerRuntime
+            ? await resolveCredentialForWork({
+                agentType: task.agentType,
+                agentOptions: reviewOverride ? null : agentOptions,
+                workspaceId: taskWorkspaceId,
+                ownerUserId: runOwnerUserId,
+                runsOn: "pod",
+              })
+            : null;
+        const codexAuthMode =
+          task.agentType === "codex" && !providerRuntime && !codexPick
+            ? await codexDefaultAuthMode(taskWorkspaceId, runOwnerUserId)
+            : "api-key";
+
         const agentConfig = adapter.buildContainerConfig({
           taskId: task.id,
           prompt: task.prompt,
@@ -520,7 +595,6 @@ export function startTaskWorker() {
           repoBranch: task.repoBranch,
           claudeAuthMode: providerRuntime ? "bedrock" : claudeAuthMode,
           codexAuthMode: providerRuntime ? "bedrock" : codexAuthMode,
-          codexAppServerUrl,
           modelProviderEnv: providerRuntime?.env,
           codexProviderConfig: providerRuntime?.codexConfig,
           optioApiUrl,
@@ -547,7 +621,7 @@ export function startTaskWorker() {
             (opt("geminiApprovalMode") as "default" | "auto_edit" | "yolo" | undefined) ??
             undefined,
           maxTurnsCoding: repoConfig?.maxTurnsCoding ?? undefined,
-          maxTurnsReview: repoConfig?.maxTurnsReview ?? undefined,
+          maxTurnsReview: reviewOverride?.maxTurnsReview ?? repoConfig?.maxTurnsReview ?? undefined,
           googleCloudProject,
           googleCloudLocation,
           claudeVertexServiceAccountKey,
@@ -577,14 +651,26 @@ export function startTaskWorker() {
         // The repository platform decides which git token is required.
         const gitToken = requiredGitTokenSecret(parsedRepo?.platform);
         const secretNames = [
-          ...new Set([...agentConfig.requiredSecrets, ...(gitToken ? [gitToken] : [])]),
+          ...new Set([
+            ...agentConfig.requiredSecrets.filter((name) => name !== codexPick?.secretName),
+            ...(gitToken ? [gitToken] : []),
+          ]),
         ];
-        const resolvedSecrets = await resolveSecretsForTask(
-          secretNames,
-          task.repoUrl,
-          taskWorkspaceId,
-          runOwnerUserId,
-        );
+        const resolvedSecrets = await repoRunSecrets({
+          agentType: task.agentType,
+          secretNames: secretNames.filter((n) => n !== gitToken),
+          repoUrl: task.repoUrl,
+          workspaceId: taskWorkspaceId,
+          userId: runOwnerUserId,
+          opencodeBaseUrl,
+        });
+        if (codexPick) resolvedSecrets[codexPick.secretName] = codexPick.value;
+        if (gitToken) {
+          Object.assign(
+            resolvedSecrets,
+            await resolveGitTokenSecret(gitToken, task.repoUrl, taskWorkspaceId, runOwnerUserId),
+          );
+        }
         if (task.agentType === "pi") {
           const pickedCredential = await resolveCredentialForWork({
             agentType: task.agentType,
@@ -604,18 +690,6 @@ export function startTaskWorker() {
             ),
           );
         }
-        if (task.agentType === "opencode") {
-          Object.assign(
-            resolvedSecrets,
-            await opencodeProviderSecrets(
-              (name) =>
-                resolveSecretsForTask([name], task.repoUrl, taskWorkspaceId, runOwnerUserId)
-                  .then((values) => values[name])
-                  .catch(() => null),
-              opencodeBaseUrl,
-            ),
-          );
-        }
         // The secrets this work picked for its pod (personal work: its owner's first).
         const picked = await resolvePodSecrets(task.podSecrets, {
           repoUrl: task.repoUrl,
@@ -625,19 +699,20 @@ export function startTaskWorker() {
         if (picked.missing.length > 0) {
           log.warn({ missing: picked.missing }, "Picked pod secrets not found");
         }
+        const connectionEnv = await connectionShellEnv({
+          repoUrl: task.repoUrl,
+          agentType: task.agentType,
+          workspaceId: taskWorkspaceId,
+          ownerUserId: runOwnerUserId,
+          settings: task.settings,
+        });
         const allEnv: Record<string, string> = {
           ...picked.env,
           ...agentConfig.env,
           ...resolvedSecrets,
           // A connection's shell env (its AWS keys, say) is this work's own
           // choice, so it beats the deployment's secrets of the same name.
-          ...(await connectionShellEnv({
-            repoUrl: task.repoUrl,
-            agentType: task.agentType,
-            workspaceId: taskWorkspaceId,
-            ownerUserId: runOwnerUserId,
-            settings: task.settings,
-          })),
+          ...connectionEnv,
         };
         Object.assign(allEnv, trace.env);
 
@@ -663,7 +738,7 @@ export function startTaskWorker() {
         }
 
         // For max-subscription mode, fetch the OAuth token from the auth proxy
-        if (task.agentType !== "pi" && claudeAuthMode === "max-subscription") {
+        if (claudeAuthMode === "max-subscription") {
           const { getClaudeAuthToken } = await import("../services/auth-service.js");
           const authResult = getClaudeAuthToken();
           if (authResult.available && authResult.token) {
@@ -677,7 +752,7 @@ export function startTaskWorker() {
         }
 
         // For oauth-token mode, read the token from the secrets store
-        if (task.agentType !== "pi" && claudeAuthMode === "oauth-token") {
+        if (claudeAuthMode === "oauth-token") {
           // Pre-flight: check the cached validation from the background worker
           // to fail fast before wasting ~10s on pod provisioning + worktree setup
           try {
@@ -718,7 +793,10 @@ export function startTaskWorker() {
 
         // Get or create a repo pod (with multi-pod scheduling)
         log.info("Getting repo pod");
-        const isRetry = (task.retryCount ?? 0) > 0;
+        // Manual retries and session resumes can leave retryCount at zero.
+        // The recorded pod, checked against this run's current boundary, is
+        // the source of affinity even if the repo scope has since changed.
+        const previousPodId = task.lastPodId ?? undefined;
         const imageConfig = repoConfig
           ? { preset: (repoConfig.imagePreset ?? "base") as PresetImageId }
           : undefined;
@@ -728,7 +806,7 @@ export function startTaskWorker() {
           podEnv,
           imageConfig,
           {
-            preferredPodId: isRetry ? ((task as any).lastPodId ?? undefined) : undefined,
+            preferredPodId: previousPodId,
             maxAgentsPerPod,
             maxPodInstances,
             networkPolicy: repoConfig?.networkPolicy ?? "unrestricted",
@@ -741,10 +819,14 @@ export function startTaskWorker() {
             workspaceId: taskWorkspaceId,
             ownerUserId: runOwnerUserId,
             credentialProfile: workCredentialProfile(task),
-            isolationPurpose: reviewOverride || task.taskType === "review" ? "review" : "work",
+            isolationPurpose: isReviewTask ? "review" : "work",
+            reserveSlot: true,
+            // Pod scope `run`: this task's own pod, kept across its retries and resumes.
+            run: { id: taskId, podScope: repoConfig?.podScope },
           },
         );
         repoPodId = pod.id;
+        slotHeld = true;
         log.info({ podName: pod.podName, instanceIndex: pod.instanceIndex }, "Repo pod ready");
 
         await taskService.updateTaskContainer(taskId, pod.podName ?? pod.podId ?? pod.id);
@@ -753,8 +835,7 @@ export function startTaskWorker() {
         // If a previous run already opened a PR for this task's branch,
         // skip the agent entirely and transition straight to pr_opened.
         // This avoids wasting compute on tasks killed by restarts/reconcile.
-        const isReviewTask0 = !!reviewOverride || task.taskType === "review";
-        if (!restartFromBranch && !resumeSessionId && !isReviewTask0) {
+        if (!restartFromBranch && !resumeSessionId && !isReviewTask) {
           const existingPr = await checkExistingPr(task.repoUrl, taskId, taskWorkspaceId);
           if (existingPr) {
             log.info(
@@ -777,13 +858,15 @@ export function startTaskWorker() {
         // Build the agent command based on type. `pr_review` no longer
         // exists as a tasks.taskType — external PR reviews run under
         // pr_review_runs via pr-review-worker.ts.
-        const isReviewTask = !!reviewOverride || task.taskType === "review";
+        // Only generated PR reviews are expected to publish. A manually
+        // requested review may have no PR or may only be for the submitter.
+        const reviewProof = reviewOverride ? await beginReviewProof(task, allEnv) : undefined;
         const agentCommand = buildAgentCommand(task.agentType, allEnv, {
           resumeSessionId,
           resumePrompt,
           isReview: isReviewTask,
           maxTurnsCoding: repoConfig?.maxTurnsCoding ?? undefined,
-          maxTurnsReview: repoConfig?.maxTurnsReview ?? undefined,
+          maxTurnsReview: reviewOverride?.maxTurnsReview ?? repoConfig?.maxTurnsReview ?? undefined,
         });
 
         // Start the agent under the run protocol (docs/plans/scale-out.md §1):
@@ -792,13 +875,57 @@ export function startTaskWorker() {
         // and this one does so right away. The task stays `provisioning`
         // until the start is recorded, so `running` always means an agent
         // some instance can attach to.
-        // On retry to the same pod, reset existing worktree instead of recreating
-        const shouldResetWorktree = isRetry && pod.id === (task as any).lastPodId;
+        // Continue in this run's checkout. An explicit fresh start, a
+        // review or a restart from the pushed PR still gets its normal setup.
+        const shouldResetWorktree =
+          pod.id === previousPodId &&
+          (task.retryCount > 0 ||
+            (!isReviewTask && !restartFromBranch && (reuseWorktree === true || !!resumeSessionId)));
+
+        // Agent work paused since the claim (services/agent-work-pause.ts):
+        // the agent doesn't start. Back to the queue, held like any queued
+        // task, or cancelled when the pause came with "Stop everything".
+        const pause = await getAgentWorkPause();
+        if (pause) {
+          const message = pauseMessage(pause);
+          log.info({ stopped: pause.stopped }, "Agent work paused — not starting the agent");
+          await taskService.transitionTask(taskId, TaskState.QUEUED, "agent_work_paused", message);
+          if (pause.stopped) {
+            await taskService.transitionTask(
+              taskId,
+              TaskState.CANCELLED,
+              "agent_work_stopped",
+              message,
+            );
+          } else {
+            await db
+              .update(tasks)
+              .set({
+                errorMessage: message,
+                reconcileBackoffUntil: new Date(Date.now() + BUDGET_RETRY_MS),
+              })
+              .where(eq(tasks.id, taskId));
+            await taskQueue.add(job.name, job.data, {
+              jobId: `${taskId}-budget-${Date.now()}`,
+              delay: BUDGET_RETRY_MS,
+              removeOnComplete: true,
+            });
+          }
+          return;
+        }
+
         const runStartedAt = new Date();
         log.info("Starting agent in worktree");
         startAttempted = true;
+        // Its secrets, masked in its output wherever it is stored or shown.
+        await registerRunSecrets(
+          task.id,
+          runSecretValues(allEnv, [resolvedSecrets, picked.env, connectionEnv]),
+        );
         const started = await repoPool.startTaskInRepoPod(pod, task.id, agentCommand, allEnv, {
+          worktreeSetup: trustedWorktreeSetup(repoConfig, isReviewTask),
           resetWorktree: shouldResetWorktree,
+          slotReserved: true,
           // Claude runs with `--input-format stream-json`: the first user
           // message arrives over stdin, which the start script primes from
           // this before the agent launches.
@@ -807,11 +934,15 @@ export function startTaskWorker() {
               ? buildInitialClaudeStreamMessage(allEnv.OPTIO_PROMPT ?? "")
               : "",
         });
-        slotHeld = true;
         if (started.output.trim()) {
           log.debug({ setup: started.output.slice(-2000) }, "Run setup output");
         }
-        await rememberRunContext(taskId, { isReviewTask, isPlanningRun, runStartedAt });
+        await rememberRunContext(taskId, {
+          isReviewTask,
+          isPlanningRun,
+          runStartedAt,
+          reviewProof,
+        });
         if (!(await recordRunStarted(hold, { podId: pod.id, pid: started.pid }))) {
           // Queued again while it was set up (a force-redo): the agent is
           // nobody's, and `endRunJob` stops it.
@@ -831,6 +962,7 @@ export function startTaskWorker() {
           isReviewTask,
           isPlanningRun,
           runStartedAt,
+          reviewProof,
           hold,
           claim: { consumedBytes: 0, execState: "started", pid: started.pid },
         });
@@ -975,6 +1107,7 @@ export function taskRef(taskId: string): AttachRef {
  * run the same way.
  */
 interface TaskRunContext {
+  reviewProof?: ReviewProof | null;
   isReviewTask: boolean;
   isPlanningRun: boolean;
   runStartedAt: Date;
@@ -983,6 +1116,7 @@ interface TaskRunContext {
 async function rememberRunContext(taskId: string, ctx: TaskRunContext): Promise<void> {
   const patch = JSON.stringify({
     run: {
+      reviewProof: ctx.reviewProof,
       isReviewTask: ctx.isReviewTask,
       isPlanningRun: ctx.isPlanningRun,
       runStartedAt: ctx.runStartedAt.toISOString(),
@@ -996,11 +1130,13 @@ async function rememberRunContext(taskId: string, ctx: TaskRunContext): Promise<
 
 function recallRunContext(task: typeof tasks.$inferSelect): TaskRunContext {
   const run = (task.metadata?.run ?? {}) as {
+    reviewProof?: ReviewProof | null;
     isReviewTask?: boolean;
     isPlanningRun?: boolean;
     runStartedAt?: string;
   };
   return {
+    reviewProof: run.reviewProof,
     isReviewTask: run.isReviewTask ?? task.taskType === "review",
     isPlanningRun: run.isPlanningRun ?? false,
     runStartedAt: run.runStartedAt
@@ -1052,6 +1188,7 @@ async function finishTaskRun(input: FinishTaskRunInput): Promise<RunEnd> {
     runDir,
     hold,
     consumedBytes: input.claim.consumedBytes,
+    watchClaudeExit: task.agentType === "claude-code" && !isPlanningRun,
     log,
     parse: (line) => parseEvent(line, taskId),
     derive(line) {
@@ -1140,6 +1277,16 @@ async function finishTaskRun(input: FinishTaskRunInput): Promise<RunEnd> {
     result.error = withStderr(result.error ?? "Agent failed", stderrTail);
   }
 
+  let successTrigger = "agent_success";
+  let successMessage = result.summary;
+  if (isReviewTask && result.success && input.reviewProof !== undefined) {
+    const delivered = await reviewDelivered(task, input.reviewProof);
+    successTrigger = delivered ? "review_posted" : "review_delivery_unconfirmed";
+    successMessage = delivered
+      ? "Review delivery confirmed on GitHub for this commit."
+      : "The review run finished. Optio could not confirm that a review was posted for this commit.";
+  }
+
   // Record the exit with this run's cost, token usage, and model, ADDED to
   // what the task already recorded — once, whichever instance gets here
   // (`settleRun` is a CAS on the exit). Each launch — a first run, a retry
@@ -1205,7 +1352,7 @@ async function finishTaskRun(input: FinishTaskRunInput): Promise<RunEnd> {
     try {
       const branches = await repoPool.listTaskBranchesInPod(pod.id, taskId);
       const detection = await detectTaskPrs(
-        { id: taskId, repoUrl: task.repoUrl },
+        { id: taskId, repoUrl: task.repoUrl, workspaceId: task.workspaceId },
         { matches: prTracker.matches, runStartedAt, branches },
       );
       detectedPrUrl = detection.primaryUrl ?? detectedPrUrl;
@@ -1256,8 +1403,7 @@ async function finishTaskRun(input: FinishTaskRunInput): Promise<RunEnd> {
     // their result lands in the parent coding task's comments.
     // Failed review runs (e.g. terminal API errors, issue #552) take the
     // failure branch below like any other run — they must not be marked
-    // completed, which would both show a false green state and count as
-    // an approval for auto-merge in subtask-service.
+    // completed. Only the provider can confirm delivery or approval.
 
     // Planning mode: agent finished planning — wait for human approval
     if (isPlanningRun && !isReviewTask) {
@@ -1316,12 +1462,7 @@ async function finishTaskRun(input: FinishTaskRunInput): Promise<RunEnd> {
       }
     } else {
       await repoPool.updateWorktreeState(taskId, "removed");
-      await taskService.transitionTask(
-        taskId,
-        TaskState.COMPLETED,
-        "agent_success",
-        result.summary,
-      );
+      await taskService.transitionTask(taskId, TaskState.COMPLETED, successTrigger, successMessage);
       log.info("Task completed");
     }
   } else {
@@ -1662,6 +1803,7 @@ export function buildAgentCommand(
         // In this mode the -p positional arg is ignored, so we intentionally use
         // the boolean --print flag and deliver the initial prompt to stdin from
         // the task worker (see writeInitialClaudeMessage).
+        observeSubagents("claude"),
         `claude --print \\`,
         `  --dangerously-skip-permissions \\`,
         `  --input-format stream-json \\`,
@@ -1673,18 +1815,17 @@ export function buildAgentCommand(
       ];
     }
     case "codex": {
-      const appServerFlag =
-        env.OPTIO_CODEX_AUTH_MODE === "app-server" && env.OPTIO_CODEX_APP_SERVER_URL
-          ? ` --app-server ${shellQuote(env.OPTIO_CODEX_APP_SERVER_URL)}`
-          : "";
+      checkCodexAuthMode(env.OPTIO_CODEX_AUTH_MODE);
       return [
-        `echo "[optio] Running OpenAI Codex${appServerFlag ? " (app-server)" : ""}..."`,
+        `echo "[optio] Running OpenAI Codex..."`,
+        observeSubagents("codex"),
+        ...EXPORT_CODEX_API_KEY,
         ...EXPORT_CODEX_HOME,
         ...LINK_CODEX_CHATGPT_LOGIN,
         // The pod is the sandbox; `--full-auto` is gone from recent Codex
         // releases. Codex reads a non-TTY stdin to EOF before its first model
         // call, and the run's stdin stays open for messages: give it none.
-        `codex exec --dangerously-bypass-approvals-and-sandbox${codexModelFlags(env)} "$OPTIO_PROMPT"${appServerFlag} --json </dev/null`,
+        `codex exec --dangerously-bypass-approvals-and-sandbox${codexModelFlags(env)} "$OPTIO_PROMPT" --json </dev/null`,
       ];
     }
     case "copilot": {

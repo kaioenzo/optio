@@ -1,5 +1,5 @@
 # Optional offline inputs; defaults retain the upstream base images.
-ARG NODE_SLIM_IMAGE=node:26.12.1-bookworm-slim@sha256:28147155d47dc31abe0a46e0d12b59b2fb3d0a2dcc5dc65fce76a074180b16fe
+ARG NODE_SLIM_IMAGE=node:26.15.1-bookworm-slim@sha256:7aca44a7e957ff8170d0ea1fcfdc4c5828cd31927abd829007d4e5b668ad207e
 ARG UBUNTU_IMAGE=ubuntu:24.04@sha256:68ee22004a9109b44973313b02ff7b1de250f1de0f5ecb628d73f579aaff33ac
 
 # Replaced with a directory or image containing store/ and pnpm.tgz.
@@ -24,12 +24,15 @@ WORKDIR /app
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
 COPY patches/ patches/
 COPY packages/mcp-bridge/ packages/mcp-bridge/
+COPY packages/shared/ packages/shared/
+COPY apps/cli/ apps/cli/
 RUN --mount=type=bind,from=pnpm-offline,target=/pnpm-offline,rw \
     if [ "$PNPM_OFFLINE" = "1" ]; then \
-      pnpm install --frozen-lockfile --ignore-scripts --filter @optio/mcp-bridge \
+      pnpm install --frozen-lockfile --ignore-scripts --filter @optio/mcp-bridge --filter @optio/cli... \
         --offline --store-dir /pnpm-offline/store; \
-    else pnpm install --frozen-lockfile --ignore-scripts --filter @optio/mcp-bridge; fi \
-    && pnpm --filter @optio/mcp-bridge build
+    else pnpm install --frozen-lockfile --ignore-scripts --filter @optio/mcp-bridge --filter @optio/cli...; fi \
+    && pnpm --filter @optio/mcp-bridge build \
+    && pnpm --filter @optio/cli build
 
 FROM ${UBUNTU_IMAGE}
 
@@ -45,17 +48,29 @@ RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-reco
     openssh-client python3 \
     && rm -rf /var/lib/apt/lists/*
 
-RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
-    | dd of=/usr/share/keyrings/githubcli-archive-keyring.gpg \
+# GitHub CLI; the keyring is checked as in images/base.Dockerfile.
+RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /tmp/gh.gpg \
+    && gpg_home="$(mktemp -d)" \
+    && GNUPGHOME="$gpg_home" gpg --show-keys --with-colons /tmp/gh.gpg \
+       | awk -F: '$1 == "pub" { p = 1; next } p && $1 == "fpr" { print $10; p = 0 }' | sort > /tmp/gh.fpr \
+    && printf '%s\n' 2C6106201985B60E6C7AC87323F3D4EA75716059 7F38BBB59D064DBCB3D84D725612B36462313325 | diff - /tmp/gh.fpr \
+    && install -m 0644 /tmp/gh.gpg /usr/share/keyrings/githubcli-archive-keyring.gpg \
+    && rm -rf "$gpg_home" /tmp/gh.gpg /tmp/gh.fpr \
     && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
     | tee /etc/apt/sources.list.d/github-cli.list > /dev/null \
     && apt-get update && apt-get install -y gh \
     && rm -rf /var/lib/apt/lists/*
 
-# GitLab CLI
-ARG GLAB_VERSION=1.91.0
+# GitLab CLI. SHA-256s from the release's checksums.txt; a new version needs both.
+ARG GLAB_VERSION=1.140.0
 RUN ARCH=$(dpkg --print-architecture) \
+    && case "$ARCH" in \
+        amd64) glab_sha256=ae615c2ab15169ab257f757732c52bf41ec884214d50281e03200bd70f2e0ede ;; \
+        arm64) glab_sha256=4c9e0359204ad51558b5c4fc8540b5b6c85681c2eec1da54585f23e815f16a0a ;; \
+        *) echo "Unsupported glab architecture: $ARCH" >&2; exit 1 ;; \
+    esac \
     && curl -fsSL "https://gitlab.com/gitlab-org/cli/-/releases/v${GLAB_VERSION}/downloads/glab_${GLAB_VERSION}_linux_${ARCH}.deb" -o /tmp/glab.deb \
+    && echo "$glab_sha256  /tmp/glab.deb" | sha256sum -c - \
     && dpkg -i /tmp/glab.deb \
     && rm /tmp/glab.deb
 
@@ -82,11 +97,13 @@ RUN apt-get update && apt-get install -y sudo \
     && rm -rf /var/lib/apt/lists/*
 
 RUN mkdir -p /workspace /opt/optio
+COPY --from=bridge /app/apps/cli/dist/subagent-observer.js /opt/optio/subagent-observer.mjs
 COPY scripts/repo-init.sh /opt/optio/repo-init.sh
 RUN chmod +x /opt/optio/repo-init.sh
 
 # MCP bridge (built in the `bridge` stage above); world-readable for the agent user
 COPY --from=bridge --chmod=0755 /app/packages/mcp-bridge/dist/mcp-bridge.js /opt/optio/mcp-bridge.js
+COPY --from=bridge --chmod=0755 /app/packages/mcp-bridge/dist/controller-mcp.js /opt/optio/controller-mcp.js
 
 # Optio credential helpers for dynamic token refresh
 COPY scripts/optio-git-credential /usr/local/bin/optio-git-credential

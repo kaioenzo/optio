@@ -31,6 +31,11 @@ export interface ContainerSpec {
   nodeSelector?: Record<string, string>;
   /** Kubernetes tolerations for pod scheduling (raw V1Toleration objects). */
   tolerations?: unknown[];
+  /**
+   * The Kubernetes RuntimeClass the pod runs under (gVisor, Kata); unset =
+   * the cluster's default runtime (docs/agent-policy.md).
+   */
+  runtimeClassName?: string;
   /** Pod annotations (e.g. karpenter.sh/do-not-disrupt). */
   annotations?: Record<string, string>;
   /** Override the default termination grace period (seconds). */
@@ -43,6 +48,12 @@ export interface ContainerSpec {
   preStop?: string[];
   /** Kubernetes service account name for the pod (for workload identity). */
   serviceAccountName?: string;
+  /** UID the main container runs as. */
+  runAsUser?: number;
+  /** Seccomp profile for the main container. */
+  seccompProfile?: string;
+  /** AppArmor profile for the main container. */
+  appArmorProfile?: string;
 }
 
 export interface VolumeMount {

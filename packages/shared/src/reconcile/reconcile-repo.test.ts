@@ -517,6 +517,44 @@ describe("reconcileRepo — NEEDS_ATTENTION", () => {
     const s = snapshot({}, { state: TaskState.NEEDS_ATTENTION });
     expect(reconcileRepo(s).kind).toBe("noop");
   });
+
+  const waitingStatus: Partial<RepoRunStatus> = {
+    state: TaskState.NEEDS_ATTENTION,
+    prUrl: "https://github.com/acme/repo/pull/1",
+    prNumber: 1,
+    prChecksStatus: "conflicts",
+  };
+
+  it("PR merged while it waits → COMPLETED", () => {
+    const s = snapshot({}, waitingStatus, { pr: makePr({ merged: true, state: "merged" }) });
+    const action = reconcileRepo(s);
+    expect(action.kind).toBe("transition");
+    if (action.kind === "transition") {
+      expect(action.to).toBe(TaskState.COMPLETED);
+      expect(action.trigger).toBe("pr_merged");
+    }
+  });
+
+  it("PR closed while it waits → FAILED", () => {
+    const s = snapshot({}, waitingStatus, { pr: makePr({ state: "closed" }) });
+    const action = reconcileRepo(s);
+    expect(action.kind).toBe("transition");
+    if (action.kind === "transition") expect(action.to).toBe(TaskState.FAILED);
+  });
+
+  it("PR still open with conflicts → noop (awaits user, no auto-resume)", () => {
+    const s = snapshot({}, waitingStatus, { pr: makePr({ mergeable: false }) });
+    const action = reconcileRepo(s);
+    expect(action.kind).toBe("noop");
+    if (action.kind === "noop") expect(action.reason).toBe("awaiting_user_intent");
+  });
+
+  it("a review task's merged PR doesn't move it", () => {
+    const s = snapshot({ taskType: "review" }, waitingStatus, {
+      pr: makePr({ merged: true, state: "merged" }),
+    });
+    expect(reconcileRepo(s).kind).toBe("noop");
+  });
 });
 
 // ── PR_OPENED ───────────────────────────────────────────────────────────────
@@ -599,6 +637,78 @@ describe("reconcileRepo — PR_OPENED", () => {
     const action = reconcileRepo(s);
     expect(action.kind).toBe("transition");
     if (action.kind === "transition") expect(action.to).toBe(TaskState.NEEDS_ATTENTION);
+  });
+
+  const attachedExecution = {
+    runId: "task-1",
+    execState: "started" as const,
+    attachedBy: "api-1",
+    attachLeaseUntil: new Date(NOW.getTime() + 30_000),
+    touchedAt: NOW,
+  };
+  const heartbeatSilentFor = (ms: number) => ({
+    lastActivityAt: new Date(NOW.getTime() - ms),
+    isStale: false,
+    silentForMs: 0,
+  });
+
+  it("an attached agent is still working: PR problems wait for it", () => {
+    const s = snapshot({}, openedStatus({ prChecksStatus: "passing" }), {
+      pr: makePr({ mergeable: false, checksStatus: "failing" }),
+      execution: attachedExecution,
+      heartbeat: heartbeatSilentFor(60_000),
+    });
+    expect(reconcileRepo(s)).toMatchObject({ kind: "noop", reason: "agent_still_running" });
+  });
+
+  it.each([
+    { name: "auto-merge", over: { autoMerge: true }, action: "autoMergePr" },
+    {
+      name: "review launch",
+      over: { reviewEnabled: true, reviewTrigger: "on_ci_pass" as const },
+      action: "launchReview",
+    },
+  ])("$name waits for an attached agent, then goes ahead", ({ over, action }) => {
+    const s = snapshot({}, openedStatus({ prChecksStatus: "pending" }), {
+      pr: makePr({ checksStatus: "passing" }),
+      execution: attachedExecution,
+      heartbeat: heartbeatSilentFor(60_000),
+    });
+    s.settings = { ...s.settings, ...over };
+    expect(reconcileRepo(s)).toMatchObject({ kind: "noop", reason: "agent_still_running" });
+    expect(reconcileRepo({ ...s, execution: null }).kind).toBe(action);
+  });
+
+  it("an attached agent silent past the stall threshold no longer holds back the PR", () => {
+    const s = snapshot({}, openedStatus({ prChecksStatus: "passing" }), {
+      pr: makePr({ mergeable: false, checksStatus: "passing" }),
+      execution: attachedExecution,
+      heartbeat: heartbeatSilentFor(300_000),
+    });
+    const action = reconcileRepo(s);
+    expect(action.kind).toBe("transition");
+    if (action.kind === "transition") expect(action.to).toBe(TaskState.NEEDS_ATTENTION);
+  });
+
+  it("an attached agent with no recorded activity does not hold back the PR", () => {
+    const s = snapshot({}, openedStatus({ prChecksStatus: "passing" }), {
+      pr: makePr({ mergeable: false, checksStatus: "passing" }),
+      execution: attachedExecution,
+    });
+    const action = reconcileRepo(s);
+    expect(action.kind).toBe("transition");
+    if (action.kind === "transition") expect(action.to).toBe(TaskState.NEEDS_ATTENTION);
+  });
+
+  it("an attached agent does not hold back a merged PR", () => {
+    const s = snapshot({}, openedStatus(), {
+      pr: makePr({ merged: true, state: "closed" }),
+      execution: attachedExecution,
+      heartbeat: heartbeatSilentFor(0),
+    });
+    const action = reconcileRepo(s);
+    expect(action.kind).toBe("transition");
+    if (action.kind === "transition") expect(action.to).toBe(TaskState.COMPLETED);
   });
 
   it("CI just started failing, autoResume → resumeAgent(ci_failure)", () => {
@@ -865,7 +975,7 @@ describe("reconcileRepo — non-coding task types", () => {
         prChecksStatus: "passing",
       },
       {
-        pr: makePr({ checksStatus: "passing" }),
+        pr: makePr({ checksStatus: "passing", headSha: "reviewed", headApproved: true }),
         settings: autoMergeReadySettings,
       },
     );
@@ -885,7 +995,7 @@ describe("reconcileRepo — non-coding task types", () => {
         prChecksStatus: "passing",
       },
       {
-        pr: makePr({ checksStatus: "passing" }),
+        pr: makePr({ checksStatus: "passing", headSha: "reviewed", headApproved: true }),
         settings: autoMergeReadySettings,
       },
     );
@@ -905,7 +1015,7 @@ describe("reconcileRepo — non-coding task types", () => {
         prChecksStatus: null,
       },
       {
-        pr: makePr({ checksStatus: "passing" }),
+        pr: makePr({ checksStatus: "passing", headSha: "reviewed", headApproved: true }),
         settings: autoMergeReadySettings,
       },
     );
@@ -941,7 +1051,7 @@ describe("reconcileRepo — non-coding task types", () => {
         prChecksStatus: "passing",
       },
       {
-        pr: makePr({ checksStatus: "passing" }),
+        pr: makePr({ checksStatus: "passing", headSha: "reviewed", headApproved: true }),
         settings: autoMergeReadySettings,
       },
     );
@@ -960,7 +1070,7 @@ describe("reconcileRepo — non-coding task types", () => {
         prChecksStatus: "passing",
       },
       {
-        pr: makePr({ checksStatus: "passing" }),
+        pr: makePr({ checksStatus: "passing", headSha: "reviewed", headApproved: true }),
         settings: autoMergeReadySettings,
       },
     );

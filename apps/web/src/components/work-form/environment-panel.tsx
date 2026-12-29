@@ -49,7 +49,10 @@ export function EnvironmentPanel({
   entryOn,
   onToggleEntry,
   onChange,
+  onOptions,
 }: {
+  /** Share this exact environment with the prompt editor, including reloads. */
+  onOptions?: (options: WorkEnvironmentOptions | null) => void;
   settings: WorkSettings;
   /** The repo the work runs in, if any (its settings are the defaults). */
   repoUrl: string | null;
@@ -82,14 +85,20 @@ export function EnvironmentPanel({
 
   useEffect(() => {
     let live = true;
+    setOptions(null);
+    onOptions?.(null);
     api
       .getWorkEnvironment({ repoUrl, agentType, owner })
-      .then((o) => live && setOptions(o))
-      .catch(() => live && setOptions(null));
+      .then((o) => {
+        if (!live) return;
+        setOptions(o);
+        onOptions?.(o);
+      })
+      .catch(() => {});
     return () => {
       live = false;
     };
-  }, [repoUrl, agentType, owner, reloads]);
+  }, [repoUrl, agentType, owner, reloads, onOptions]);
 
   useEffect(() => {
     if (!pendingEntry || !options) return;
@@ -329,7 +338,13 @@ function PrSettings({
           onChange={(v) =>
             onChange({
               review:
-                v === REPO ? undefined : { enabled: true, trigger: v as "on_pr" | "on_ci_pass" },
+                v === REPO
+                  ? undefined
+                  : {
+                      enabled: true,
+                      trigger: v as "on_pr" | "on_ci_pass",
+                      ...(settings.review?.depth ? { depth: settings.review.depth } : {}),
+                    },
             })
           }
           options={[
@@ -339,6 +354,23 @@ function PrSettings({
           ]}
         />
       </div>
+      {settings.review?.enabled && (
+        // This work's review: thorough (context and tests) or light (the
+        // diff, top findings). Over a repo that reviews thoroughly it stays
+        // thorough (shared work/settings.ts `effectiveReviewDepth`).
+        <div>
+          <label className="block text-xs text-text-muted mb-1">Review depth</label>
+          <Segmented
+            value={settings.review.depth ?? "thorough"}
+            onChange={(depth) => onChange({ review: { ...settings.review, enabled: true, depth } })}
+            aria-label="Review depth"
+            options={[
+              { value: "thorough", label: "Thorough" },
+              { value: "light", label: "Light (the diff only)" },
+            ]}
+          />
+        </div>
+      )}
       <div className="flex flex-wrap gap-6">
         <div>
           <label className="block text-xs text-text-muted mb-1">PRs</label>

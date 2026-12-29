@@ -1,9 +1,15 @@
 // @vitest-environment node
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
-import { createHash } from "node:crypto";
+
 import { GET, POST } from "./[...path]/route.js";
 import { GET as callback } from "../auth/callback/route.js";
+
+// Independently check the standard S256 browser challenge using the browser API.
+async function expectedChallenge(value: string) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return Buffer.from(digest).toString("base64url");
+}
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -27,7 +33,7 @@ describe("browser authentication boundaries", () => {
     expect(response.headers.get("set-cookie")).toContain("HttpOnly");
     expect(response.headers.get("set-cookie")).toContain("Secure");
     expect(new URL(fetch.mock.calls[0][0]).searchParams.get("browserChallenge")).toBe(
-      createHash("sha256").update(verifier.value).digest("base64url"),
+      await expectedChallenge(verifier.value),
     );
     expect(await response.json()).toEqual({ code: "ldap-code" });
   });
@@ -50,6 +56,31 @@ describe("browser authentication boundaries", () => {
     const hostile = await POST(request("https://evil.example"));
     expect(hostile.status).toBe(403);
     expect(hostile.cookies.get("__Host-optio_oauth_verifier")).toBeUndefined();
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+  it("answers 404 for the API's pod-only /api/internal paths without forwarding them", async () => {
+    const fetch = vi.fn().mockResolvedValue(Response.json({ ok: true }));
+    vi.stubGlobal("fetch", fetch);
+    for (const path of [
+      "/api/internal",
+      "/api/internal/git-credentials?scope=x",
+      "/api/internal/persistent-agents/inbox",
+      "/api/%69nternal/persistent-agents",
+      "//api//internal/persistent-agents",
+    ]) {
+      const res = await GET(new NextRequest(`https://optio.example${path}`));
+      expect(res.status, path).toBe(404);
+    }
+    const posted = await POST(
+      new NextRequest("https://optio.example/api/internal/persistent-agents/send", {
+        method: "POST",
+        body: "{}",
+      }),
+    );
+    expect(posted.status).toBe(404);
+    expect(fetch).not.toHaveBeenCalled();
+    // Paths that merely start with the same letters still go through.
+    await GET(new NextRequest("https://optio.example/api/internals"));
     expect(fetch).toHaveBeenCalledTimes(1);
   });
   it("forwards the browser's address so the API's per-client limits count the browser", async () => {
@@ -110,7 +141,7 @@ describe("browser authentication boundaries", () => {
     expect(response.headers.get("set-cookie")).toContain("Secure");
     const target = new URL(fetch.mock.calls[0][0]);
     expect(target.searchParams.get("browserChallenge")).toBe(
-      createHash("sha256").update(verifier.value).digest("base64url"),
+      await expectedChallenge(verifier.value),
     );
   });
 

@@ -53,6 +53,22 @@ async function main() {
   // patches module prototypes which only works before instrumented modules load.
   await initTelemetry();
 
+  // Watch the key-exchange group of every TLS connection (docs/pq-readiness.md).
+  // This runs before the imports below because some of them open connections
+  // as they load: worker and service modules create BullMQ queues at import
+  // time, and ioredis connects them on the next tick. Neither module imported
+  // here opens a connection.
+  {
+    const { redisConnectionUrls, redisTlsOptions } = await import("./services/redis-config.js");
+    const { logTlsStackInfo, initTlsObservability, kubernetesEndpoint, redisTlsPorts } =
+      await import("./services/tls-observability.js");
+    logTlsStackInfo();
+    initTlsObservability({
+      kubernetes: kubernetesEndpoint(),
+      redisPorts: redisTlsPorts(redisConnectionUrls, !!redisTlsOptions),
+    });
+  }
+
   // Dynamic imports after telemetry init to ensure auto-instrumentation patches apply
   const { Queue } = await import("bullmq");
   const { buildServer } = await import("./server.js");
@@ -75,7 +91,6 @@ async function main() {
   const { REPEAT_QUEUE_NAMES, removeLegacyRepeatables } = await import("./services/repeat-jobs.js");
   const { getBullMQOptions, describeRedisConfig, inspectRedisEviction, closeSharedRedisClients } =
     await import("./services/redis-config.js");
-  const { logTlsStackInfo, initTlsObservability } = await import("./services/tls-observability.js");
 
   const bullmqOpts = getBullMQOptions();
 
@@ -153,9 +168,22 @@ async function main() {
   const { dirname, join } = await import("node:path");
   const { fileURLToPath } = await import("node:url");
   const migrationsPath = join(dirname(fileURLToPath(import.meta.url)), "db", "migrations");
+  // The database may still be starting, or upgrading (docs/postgres-18.md).
+  const { waitForDatabase } = await import("./db/wait-for-database.js");
+  const { sql: rawSql } = await import("drizzle-orm");
+  await waitForDatabase(() => db.execute(rawSql`SELECT 1`), {
+    log: (attempt, err) =>
+      logger.warn(
+        { attempt, err: err instanceof Error ? err.message : String(err) },
+        "Database not reachable yet (starting, or PostgreSQL upgrading); retrying",
+      ),
+  });
   const applied = await migrateSafe(db, migrationsPath);
   logger.info({ applied }, "Database migrations applied");
   logger.info({ instanceId: INSTANCE_ID }, "API instance");
+
+  const { sealPlaintextTriggerKeys } = await import("./services/trigger-signing-keys.js");
+  await sealPlaintextTriggerKeys();
 
   // Heal contradictory (scope='global', workspace_id IS NOT NULL) secret rows
   // left over from issue #509. Idempotent — a no-op once the data is clean.
@@ -176,6 +204,20 @@ async function main() {
   await dropStoredEnvironmentGrants()
     .then((n) => n > 0 && logger.info({ accounts: n }, "Dropped stored environment admin grants"))
     .catch((err) => logger.error({ err }, "dropStoredEnvironmentGrants failed at boot"));
+  // Say so when deployment admins are admins of every workspace: an operator
+  // reading the log should see who can act anywhere.
+  const { DEPLOYMENT_ADMINS_ALL_WORKSPACES, switchPolicy } =
+    await import("./services/deployment-settings.js");
+  await switchPolicy(DEPLOYMENT_ADMINS_ALL_WORKSPACES)
+    .then(
+      (p) =>
+        p.value &&
+        logger.info(
+          { source: p.source },
+          "Deployment admins are admins of every workspace (deployment-admins.all-workspaces)",
+        ),
+    )
+    .catch(() => {});
 
   // Seed built-in connection providers (idempotent upsert)
   const { seedBuiltInProviders, sealPlaintextConnectionSecrets } =
@@ -285,10 +327,6 @@ async function main() {
   const { startSessionBusInBackground, stopSessionBus } = await import("./services/session-bus.js");
   startSessionBusInBackground();
 
-  // Log TLS stack info and start observing negotiated key-exchange groups
-  logTlsStackInfo();
-  initTlsObservability();
-
   // --- Background initialization (after listen) ---
 
   // Repeat jobs an older build registered (see cleanLegacyRepeatJobs).
@@ -356,6 +394,10 @@ async function main() {
   const localSweepWorker = startLocalSweepWorker();
   logger.info("Local sweep worker started");
 
+  const { startNotifyWorker } = await import("./workers/notify-worker.js");
+  const notifyWorker = startNotifyWorker();
+  const { startDirectorySyncWorker } = await import("./workers/directory-sync-worker.js");
+  const directorySyncWorker = startDirectorySyncWorker();
   const sweepWorker = startSweepWorker();
   const { startDeliveryWorker } = await import("./workers/trigger-delivery-worker.js");
   const deliveryWorker = startDeliveryWorker();
@@ -376,6 +418,8 @@ async function main() {
   // Graceful shutdown
   const shutdown = async () => {
     logger.info("Shutting down...");
+    await directorySyncWorker.close();
+    await notifyWorker.close();
     await sessionMessageWorker.close();
     // First: let go of every run this instance streams — the exec severed,
     // the lease given up now — so another instance picks them up in

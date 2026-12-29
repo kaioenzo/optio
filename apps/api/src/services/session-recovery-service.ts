@@ -51,6 +51,22 @@ export async function sessionRecovery(kind: SessionKind, id: string): Promise<Se
   if (session.state === "ended")
     return recovery("ended", "This session has ended. Chat history is preserved.");
   const pod = session.podId ? await getPod(session.podId) : null;
+  // The first turn or shell may still be provisioning the session pod.
+  if (!pod?.podName && session.agentRuntime) {
+    const turn = await latestSessionTurn(id);
+    if (!session.podId && turn?.state === "running")
+      return recovery(
+        "reconnecting",
+        "Provisioning the agent workspace. Your message is already queued.",
+      );
+    if (session.podId && session.repoUrl)
+      return recovery(
+        "lost",
+        "This checkout is unavailable. Review saved output before continuing.",
+      );
+    if (turn?.state !== "running")
+      return recovery("live", "Ready. The agent starts its workspace with your next message.");
+  }
   if (!pod?.podName)
     return recovery(
       "lost",
@@ -74,7 +90,17 @@ export async function sessionRecovery(kind: SessionKind, id: string): Promise<Se
             "The process stopped in an ephemeral pod. Chat history is preserved; commands will not be replayed.",
           );
     }
-    if (status.startedAt && status.startedAt.getTime() > session.createdAt.getTime()) {
+    // Agent sessions keep no process between turns, and their pod usually
+    // starts after the session was created. Only a running turn can lose one.
+    let since: Date | null = session.createdAt;
+    if (session.agentRuntime) {
+      const turn = await latestSessionTurn(id);
+      since = turn?.state === "running" ? turn.startedAt : null;
+      // A new pod starts after the first message. Its original startup is
+      // not a restart of the running agent.
+      if (since && pod.createdAt >= since) since = pod.updatedAt;
+    }
+    if (status.startedAt && since && status.startedAt.getTime() > since.getTime()) {
       return recovery(
         pod.managedBy === "statefulset" ? "resumable" : "lost",
         pod.managedBy === "statefulset"

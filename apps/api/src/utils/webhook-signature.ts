@@ -2,14 +2,14 @@
  * Signature checks and raw-body capture for the inbound webhook receivers
  * (Slack Events + interactive actions, Linear, PagerDuty, Jira, Sentry,
  * GitLab's shared token) and the shared secret check for self-secret
- * deliveries (Pylon, Alertmanager, Datadog). These routes are public — the
+ * deliveries (Pylon, Alertmanager, Datadog, Jenkins). These routes are public — the
  * providers can't hold an Optio session — so the provider's HMAC over the
  * exact request bytes (or the trigger's own secret in a header) is their
  * only authentication. See the PUBLIC_WEBHOOK_RECEIVERS list in
  * plugins/auth.ts.
  */
 import type { FastifyReply, FastifyRequest } from "fastify";
-import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, scrypt, timingSafeEqual } from "node:crypto";
 import { Readable } from "node:stream";
 
 /** Slack: 5 minutes; Linear documents a 60 s window. */
@@ -21,12 +21,11 @@ export function hmacHex(secret: string, message: string | Buffer): string {
 }
 
 export function safeEqualHex(a: string, b: string): boolean {
-  if (a.length !== b.length || a.length === 0) return false;
-  try {
-    return timingSafeEqual(Buffer.from(a, "hex"), Buffer.from(b, "hex"));
-  } catch {
+  // Buffer.from(..., "hex") silently truncates invalid or odd-length input.
+  if (a.length !== b.length || a.length % 2 || !/^[a-f0-9]+$/i.test(a) || !/^[a-f0-9]+$/i.test(b)) {
     return false;
   }
+  return timingSafeEqual(Buffer.from(a, "hex"), Buffer.from(b, "hex"));
 }
 
 /** Slack request signing: `v0=` + HMAC-SHA256(`v0:${ts}:${rawBody}`). */
@@ -75,6 +74,73 @@ export function verifyPagerDutySignature(
     .map((s) => s.trim())
     .filter((s) => s.startsWith("v1="))
     .some((s) => safeEqualHex(expected, s.slice(3)));
+}
+
+// Both administrator-supplied and generated tokens use a salted verifier.
+// Keep the work factor in code so stored data cannot change its resource use.
+// scrypt-v1 needs about 32 MiB per invocation. Leave worker slots available
+// for unrelated I/O, and bound the backlog across all hooks on this replica.
+const pending: Array<() => void> = [];
+let running = 0;
+export class TriggerSecretBusyError extends Error {
+  constructor() {
+    super("Trigger verification is busy. Retry shortly.");
+  }
+}
+async function derive(token: string, salt: Buffer): Promise<Buffer> {
+  if (running < 2) running++;
+  else {
+    if (pending.length >= 16) throw new TriggerSecretBusyError();
+    await new Promise<void>((resolve) => pending.push(resolve));
+  }
+  try {
+    return await new Promise<Buffer>((resolve, reject) => {
+      scrypt(token, salt, 32, { N: 32768, r: 8, p: 3, maxmem: 48 * 1024 * 1024 }, (error, key) =>
+        error ? reject(error) : resolve(key),
+      );
+    });
+  } finally {
+    const next = pending.shift();
+    if (next) next();
+    else running--;
+  }
+}
+
+export async function triggerSecretDigest(token: string) {
+  const salt = randomBytes(16);
+  return {
+    algorithm: "scrypt-v1",
+    salt: salt.toString("hex"),
+    digest: (await derive(token, salt)).toString("hex"),
+  };
+}
+
+export async function verifyTriggerSecret(
+  given: string | undefined,
+  stored: unknown,
+): Promise<boolean> {
+  if (!given || !stored || typeof stored !== "object" || Array.isArray(stored)) return false;
+  // Read-only compatibility with the original verifier until the token rotates.
+  if ("sha256" in stored && Object.keys(stored).length === 1) {
+    return (
+      typeof stored.sha256 === "string" &&
+      safeEqualHex(createHash("sha256").update(given).digest("hex"), stored.sha256)
+    );
+  }
+  if (
+    !("algorithm" in stored) ||
+    stored.algorithm !== "scrypt-v1" ||
+    !("salt" in stored) ||
+    typeof stored.salt !== "string" ||
+    !/^[0-9a-f]{32}$/.test(stored.salt) ||
+    !("digest" in stored) ||
+    typeof stored.digest !== "string" ||
+    !/^[0-9a-f]{64}$/.test(stored.digest) ||
+    Object.keys(stored).length !== 3
+  )
+    return false;
+  const derived = await derive(given, Buffer.from(stored.salt, "hex"));
+  return timingSafeEqual(derived, Buffer.from(stored.digest, "hex"));
 }
 
 /**

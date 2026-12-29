@@ -1,3 +1,11 @@
+import * as workspaceGroups from "../services/workspace-groups.js";
+import {
+  workspaceCreateRefusal,
+  accessGroupsUpdateRefusal,
+  logWorkspaceAccessChange,
+} from "../services/deployment-admin-gates.js";
+
+import { auditEvent } from "../services/audit.js";
 import type { FastifyInstance } from "fastify";
 import type { ZodTypeProvider } from "fastify-type-provider-zod";
 import { z } from "zod";
@@ -5,10 +13,31 @@ import * as workspaceService from "../services/workspace-service.js";
 import { isDeploymentAdmin } from "../services/sign-in-config-service.js";
 import { ErrorResponseSchema, IdParamsSchema } from "../schemas/common.js";
 import { WorkspaceSchema, WorkspaceMemberSchema } from "../schemas/workspace.js";
-import { workspaceCreationRefusal } from "../services/deployment-admin-gates.js";
+import { accessNotingDeploymentAdmin } from "../services/deployment-admin-audit.js";
+
+/**
+ * The caller's role in workspace `id` (from the path, which need not be their
+ * active workspace): a deployment admin acting there through the grant is
+ * noted in that workspace's activity log, as the auth plugin does for the
+ * active one.
+ */
+async function roleIn(id: string, userId: string) {
+  return (await accessNotingDeploymentAdmin(id, userId))?.role ?? null;
+}
 
 const createWorkspaceSchema = z
   .object({
+    accessGroups: z
+      .array(z.string().max(256))
+      .max(workspaceGroups.MAX_ACCESS_GROUPS)
+      .optional()
+      .describe(
+        "Identity-provider groups whose members join this workspace on sign-in (or find it under Discoverable); compared case-insensitively",
+      ),
+    accessGroupsRole: z
+      .enum(["member", "viewer"])
+      .optional()
+      .describe("The role people joining by group get"),
     name: z.string().min(1).max(100),
     slug: z
       .string()
@@ -22,6 +51,17 @@ const createWorkspaceSchema = z
 
 const updateWorkspaceSchema = z
   .object({
+    accessGroups: z
+      .array(z.string().max(256))
+      .max(workspaceGroups.MAX_ACCESS_GROUPS)
+      .optional()
+      .describe(
+        "Identity-provider groups whose members join this workspace on sign-in (or find it under Discoverable); compared case-insensitively",
+      ),
+    accessGroupsRole: z
+      .enum(["member", "viewer"])
+      .optional()
+      .describe("The role people joining by group get"),
     name: z.string().min(1).max(100).optional(),
     slug: z
       .string()
@@ -115,8 +155,40 @@ const WorkspaceDetailResponseSchema = z.object({
   workspace: WorkspaceSchema,
   role: z.string(),
 });
-const MemberListResponseSchema = z.object({ members: z.array(WorkspaceMemberSchema) });
+const MemberListResponseSchema = z.object({
+  members: z.array(WorkspaceMemberSchema),
+  deploymentAdmins: z
+    .array(
+      z.object({
+        userId: z.string(),
+        email: z.string(),
+        displayName: z.string(),
+        avatarUrl: z.string().nullable(),
+        membershipRole: z
+          .enum(["admin", "member", "viewer"])
+          .nullable()
+          .describe("Their own membership role here; null when they aren't a member"),
+      }),
+    )
+    .describe(
+      "Deployment admins, who are admins here through the grant while deployment admins " +
+        "are admins of every workspace (empty while that is off)",
+    ),
+});
 const OkResponseSchema = z.object({ ok: z.boolean() });
+
+const DiscoverableListResponseSchema = z.object({
+  workspaces: z.array(
+    z.object({
+      id: z.string(),
+      name: z.string(),
+      slug: z.string(),
+      description: z.string().nullable(),
+      role: z.enum(["member", "viewer"]),
+    }),
+  ),
+});
+const JoinResponseSchema = z.object({ ok: z.boolean(), role: z.enum(["member", "viewer"]) });
 
 export async function workspaceRoutes(rawApp: FastifyInstance) {
   const app = rawApp.withTypeProvider<ZodTypeProvider>();
@@ -128,8 +200,12 @@ export async function workspaceRoutes(rawApp: FastifyInstance) {
         operationId: "listUserWorkspaces",
         summary: "List the current user's workspaces",
         description:
-          "Return all workspaces the authenticated user is a member of, and the one this " +
-          "request was served in (its `x-workspace-id`, else the user's default).",
+          "Return the workspaces the authenticated user is a member of. When the deployment " +
+          "makes deployment admins admins of every workspace " +
+          "(`OPTIO_DEPLOYMENT_ADMINS_ALL_WORKSPACES`), a deployment admin gets every " +
+          "workspace, as admin; the ones that role comes from are marked `viaDeploymentAdmin`. " +
+          "Also returns the one this request was served in (its `x-workspace-id`, else the " +
+          "user's default).",
         tags: ["Workspaces"],
         response: { 200: WorkspaceListResponseSchema, 401: ErrorResponseSchema },
       },
@@ -143,6 +219,62 @@ export async function workspaceRoutes(rawApp: FastifyInstance) {
           ? { workspaces, currentWorkspaceId: req.user.workspaceId }
           : { workspaces },
       );
+    },
+  );
+
+  app.get(
+    "/api/workspaces/discoverable",
+    {
+      schema: {
+        operationId: "listDiscoverableWorkspaces",
+        summary: "List workspaces your groups open",
+        description:
+          "Workspaces whose access groups include one of the caller's identity-provider " +
+          "groups (as of their last sign-in) that they aren't a member of yet.",
+        tags: ["Workspaces"],
+        response: { 200: DiscoverableListResponseSchema, 401: ErrorResponseSchema },
+      },
+    },
+    async (req, reply) => {
+      if (!req.user) return reply.status(401).send({ error: "Authentication required" });
+      const workspaces = await workspaceGroups.listDiscoverableWorkspaces(req.user.id);
+      reply.send({ workspaces });
+    },
+  );
+
+  app.post(
+    "/api/workspaces/:id/join",
+    {
+      schema: {
+        operationId: "joinWorkspace",
+        summary: "Join a workspace your groups open",
+        description:
+          "Join a discoverable workspace with its group role. 403 when none of the caller's " +
+          "groups is among its access groups; 409 when already a member.",
+        tags: ["Workspaces"],
+        params: IdParamsSchema,
+        response: {
+          200: JoinResponseSchema,
+          401: ErrorResponseSchema,
+          403: ErrorResponseSchema,
+          409: ErrorResponseSchema,
+        },
+      },
+    },
+    async (req, reply) => {
+      if (!req.user) return reply.status(401).send({ error: "Authentication required" });
+      try {
+        const { role } = await workspaceGroups.joinDiscoverableWorkspace(
+          req.user.id,
+          req.params.id,
+        );
+        reply.send({ ok: true, role });
+      } catch (err) {
+        if (err instanceof workspaceGroups.WorkspaceGroupError) {
+          return reply.status(err.status).send({ error: err.message });
+        }
+        throw err;
+      }
     },
   );
 
@@ -169,7 +301,7 @@ export async function workspaceRoutes(rawApp: FastifyInstance) {
       const workspace = await workspaceService.getWorkspace(id);
       if (!workspace) return reply.status(404).send({ error: "Workspace not found" });
 
-      const role = await workspaceService.getUserRole(id, req.user.id);
+      const role = await roleIn(id, req.user.id);
       if (!role) return reply.status(403).send({ error: "Not a member of this workspace" });
 
       reply.send({ workspace, role });
@@ -197,9 +329,18 @@ export async function workspaceRoutes(rawApp: FastifyInstance) {
     async (req, reply) => {
       if (!req.user) return reply.status(401).send({ error: "Authentication required" });
       // Who may create workspaces (deployment-admin-gates.ts): everyone, by default.
-      const refused = await workspaceCreationRefusal(req);
+      const refused = await workspaceCreateRefusal(req, req.body);
       if (refused) return reply.status(403).send({ error: refused });
       const workspace = await workspaceService.createWorkspace(req.body, req.user.id);
+      if (req.body.accessGroups !== undefined || req.body.accessGroupsRole !== undefined)
+        logWorkspaceAccessChange(req, "workspace.access_groups", workspace.id, req.body);
+
+      void auditEvent({
+        req,
+        action: "workspace.create",
+        workspaceId: workspace.id,
+        details: { id: workspace.id, name: workspace.name, slug: workspace.slug },
+      });
       reply.status(201).send({ workspace });
     },
   );
@@ -227,7 +368,7 @@ export async function workspaceRoutes(rawApp: FastifyInstance) {
       if (!req.user) return reply.status(401).send({ error: "Authentication required" });
       const { id } = req.params;
 
-      const role = await workspaceService.getUserRole(id, req.user.id);
+      const role = await roleIn(id, req.user.id);
       if (role !== "admin") return reply.status(403).send({ error: "Admin role required" });
 
       if (req.body.autoJoinDomains !== undefined) {
@@ -235,6 +376,8 @@ export async function workspaceRoutes(rawApp: FastifyInstance) {
         if (claimError) return reply.status(403).send({ error: claimError });
       }
 
+      const groupsRefused = await accessGroupsUpdateRefusal(req, id, req.body);
+      if (groupsRefused) return reply.status(403).send({ error: groupsRefused });
       let workspace;
       try {
         workspace = await workspaceService.updateWorkspace(id, req.body);
@@ -245,6 +388,15 @@ export async function workspaceRoutes(rawApp: FastifyInstance) {
         throw err;
       }
       if (!workspace) return reply.status(404).send({ error: "Workspace not found" });
+      if (req.body.accessGroups !== undefined || req.body.accessGroupsRole !== undefined)
+        logWorkspaceAccessChange(req, "workspace.access_groups", id, req.body);
+
+      void auditEvent({
+        req,
+        action: "workspace.settings",
+        workspaceId: id,
+        details: { fields: Object.keys(req.body).sort() },
+      });
       reply.send({ workspace });
     },
   );
@@ -269,10 +421,14 @@ export async function workspaceRoutes(rawApp: FastifyInstance) {
       if (!req.user) return reply.status(401).send({ error: "Authentication required" });
       const { id } = req.params;
 
-      const role = await workspaceService.getUserRole(id, req.user.id);
-      if (role !== "admin") return reply.status(403).send({ error: "Admin role required" });
+      const access = await accessNotingDeploymentAdmin(id, req.user.id);
+      if (access?.role !== "admin") return reply.status(403).send({ error: "Admin role required" });
 
-      await workspaceService.deleteWorkspace(id);
+      await workspaceService.deleteWorkspace(
+        id,
+        access.viaDeploymentAdmin ? req.user.id : undefined,
+      );
+      void auditEvent({ req, action: "workspace.delete", workspaceId: id, details: { id } });
       reply.status(204).send(null);
     },
   );
@@ -298,6 +454,8 @@ export async function workspaceRoutes(rawApp: FastifyInstance) {
     async (req, reply) => {
       if (!req.user) return reply.status(401).send({ error: "Authentication required" });
       const { id } = req.params;
+      // Noted in the workspace switched to when it is reached through the grant.
+      await roleIn(id, req.user.id);
       try {
         await workspaceService.switchWorkspace(req.user.id, id);
       } catch (err) {
@@ -316,7 +474,9 @@ export async function workspaceRoutes(rawApp: FastifyInstance) {
       schema: {
         operationId: "listWorkspaceMembers",
         summary: "List workspace members",
-        description: "Return all members of a workspace. Any member can call this.",
+        description:
+          "Return all members of a workspace, and the deployment admins who are admins of it " +
+          "through the grant (`deployment-admins.all-workspaces`). Any member can call this.",
         tags: ["Workspaces"],
         params: IdParamsSchema,
         response: {
@@ -330,11 +490,14 @@ export async function workspaceRoutes(rawApp: FastifyInstance) {
       if (!req.user) return reply.status(401).send({ error: "Authentication required" });
       const { id } = req.params;
 
-      const role = await workspaceService.getUserRole(id, req.user.id);
+      const role = await roleIn(id, req.user.id);
       if (!role) return reply.status(403).send({ error: "Not a member of this workspace" });
 
-      const members = await workspaceService.listMembers(id);
-      reply.send({ members });
+      const [members, deploymentAdmins] = await Promise.all([
+        workspaceService.listMembers(id),
+        workspaceService.listWorkspaceDeploymentAdmins(id),
+      ]);
+      reply.send({ members, deploymentAdmins });
     },
   );
 
@@ -365,7 +528,7 @@ export async function workspaceRoutes(rawApp: FastifyInstance) {
       if (!req.user) return reply.status(401).send({ error: "Authentication required" });
       const { id } = req.params;
 
-      const callerRole = await workspaceService.getUserRole(id, req.user.id);
+      const callerRole = await roleIn(id, req.user.id);
       if (callerRole !== "admin") return reply.status(403).send({ error: "Admin role required" });
 
       try {
@@ -380,6 +543,12 @@ export async function workspaceRoutes(rawApp: FastifyInstance) {
         }
         throw err;
       }
+      void auditEvent({
+        req,
+        action: "workspace.member.add",
+        workspaceId: id,
+        details: { targetUserId: req.body.userId, role: req.body.role ?? "member" },
+      });
       reply.status(201).send({ ok: true });
     },
   );
@@ -405,10 +574,16 @@ export async function workspaceRoutes(rawApp: FastifyInstance) {
       if (!req.user) return reply.status(401).send({ error: "Authentication required" });
       const { id, userId } = req.params;
 
-      const callerRole = await workspaceService.getUserRole(id, req.user.id);
+      const callerRole = await roleIn(id, req.user.id);
       if (callerRole !== "admin") return reply.status(403).send({ error: "Admin role required" });
 
       await workspaceService.updateMemberRole(id, userId, req.body.role);
+      void auditEvent({
+        req,
+        action: "workspace.member.role",
+        workspaceId: id,
+        details: { targetUserId: userId, role: req.body.role },
+      });
       reply.send({ ok: true });
     },
   );
@@ -433,10 +608,16 @@ export async function workspaceRoutes(rawApp: FastifyInstance) {
       if (!req.user) return reply.status(401).send({ error: "Authentication required" });
       const { id, userId } = req.params;
 
-      const callerRole = await workspaceService.getUserRole(id, req.user.id);
+      const callerRole = await roleIn(id, req.user.id);
       if (callerRole !== "admin") return reply.status(403).send({ error: "Admin role required" });
 
       await workspaceService.removeMember(id, userId);
+      void auditEvent({
+        req,
+        action: "workspace.member.remove",
+        workspaceId: id,
+        details: { targetUserId: userId },
+      });
       reply.status(204).send(null);
     },
   );

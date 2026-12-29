@@ -1,7 +1,7 @@
 import type { AgentTaskInput, AgentContainerConfig, AgentResult } from "@optio/shared";
 import { TASK_BRANCH_PREFIX } from "@optio/shared";
 import type { AgentAdapter, AgentResultParser } from "./types.js";
-import { firstMatch, parseAllLines } from "./types.js";
+import { firstPrMatch, inOrder, parseAllLines } from "./types.js";
 import {
   OPENCODE_GLOBAL_AGENTS_MD,
   OPENCODE_GLOBAL_AGENTS_MD_PATH,
@@ -47,13 +47,13 @@ export class OpenCodeAdapter implements AgentAdapter {
 
   validateSecrets(availableSecrets: string[]): { valid: boolean; missing: string[] } {
     // OpenCode is provider-agnostic — it needs at least one provider API key.
-    // Note: when opencodeBaseUrl is set, buildContainerConfig() skips requiredSecrets
-    // and injects a placeholder key, so missing provider keys won't block execution.
+    // Note: when opencodeBaseUrl is set, buildContainerConfig() injects a placeholder
+    // key, so missing provider keys won't block execution.
     const acceptedKeys: readonly string[] = OPENCODE_PROVIDER_KEYS;
     const hasAny = acceptedKeys.some((k) => availableSecrets.includes(k));
     return {
       valid: hasAny,
-      missing: hasAny ? [] : ["ANTHROPIC_API_KEY or OPENAI_API_KEY"],
+      missing: hasAny ? [] : [OPENCODE_PROVIDER_KEYS.join(" or ")],
     };
   }
 
@@ -69,9 +69,8 @@ export class OpenCodeAdapter implements AgentAdapter {
       OPTIO_BRANCH_NAME: `${TASK_BRANCH_PREFIX}${input.taskId}`,
     };
 
-    // OpenCode accepts any one provider key: workers resolve that alternative
-    // explicitly (opencodeProviderSecrets), so naming them all here would
-    // demand every key at once.
+    // Provider keys are "any one of" (OPENCODE_PROVIDER_KEYS), which a required
+    // list cannot express: the API resolves them with opencodeProviderSecrets.
     const requiredSecrets: string[] = [];
 
     const setupFiles: AgentContainerConfig["setupFiles"] = [];
@@ -129,8 +128,8 @@ export class OpenCodeAdapter implements AgentAdapter {
 
   createResultParser(): AgentResultParser {
     // Extract the PR URL from anywhere in the output (its first mention)
-    const pr = firstMatch(
-      /https:\/\/(?![\w.-]+\/api\/)[^\s"]+\/(?:pull\/\d+|-\/merge_requests\/\d+)/,
+    const pr = firstPrMatch(
+      /^https:\/\/(?![\w.-]+\/api\/)[^\s"]+\/(?:pull\/\d+|-\/merge_requests\/\d+)/,
     );
     const parsed = this.logParser();
     return {
@@ -306,18 +305,26 @@ function isRawTextError(line: string): boolean {
   // Auth / API key errors
   if (
     /error|failed|fatal/i.test(line) &&
-    /ANTHROPIC_API_KEY|OPENAI_API_KEY|GROQ_API_KEY|api.?key|authentication|unauthorized|forbidden/i.test(
+    /ANTHROPIC_API_KEY|OPENAI_API_KEY|GROQ_API_KEY|OPENCODE_API_KEY|api.?key|authentication|unauthorized|forbidden/i.test(
       line,
     )
   ) {
     return true;
   }
   // Provider errors
-  if (/invalid.*key|key.*invalid|api.*error/i.test(line)) {
+  if (
+    inOrder(line, "invalid", "key") ||
+    inOrder(line, "key", "invalid") ||
+    inOrder(line, "api", "error")
+  ) {
     return true;
   }
   // Model not found
-  if (/model.*not found|model_not_found|does not exist|invalid.*model/i.test(line)) {
+  if (
+    /model_not_found|does not exist/i.test(line) ||
+    inOrder(line, "model", "not found") ||
+    inOrder(line, "invalid", "model")
+  ) {
     return true;
   }
   // Server errors

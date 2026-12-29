@@ -11,6 +11,8 @@ const mockGetRepoByUrl = vi.fn();
 const mockCreateRepo = vi.fn();
 const mockUpdateRepo = vi.fn();
 const mockDeleteRepo = vi.fn();
+const logAction = vi.hoisted(() => vi.fn().mockResolvedValue(undefined));
+vi.mock("../services/optio-action-service.js", () => ({ logAction }));
 
 const mockModelBelongsToAgent = vi.fn(async (agentType: string, model: string) =>
   modelBelongsToAgentCatalog(agentType, model),
@@ -50,6 +52,13 @@ vi.mock("../services/github-repo-browse-service.js", () => ({
 const mockGetGitPlatformForRepo = vi.fn();
 vi.mock("../services/git-token-service.js", () => ({
   getGitPlatformForRepo: (...args: unknown[]) => mockGetGitPlatformForRepo(...args),
+}));
+
+// The merge confirmation switch reads the database; the unit job has none.
+const mockMergeConfirmationRequired = vi.fn(async () => false);
+vi.mock("../services/deployment-settings.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../services/deployment-settings.js")>()),
+  mergeConfirmationRequired: () => mockMergeConfirmationRequired(),
 }));
 
 import { repoRoutes } from "./repos.js";
@@ -323,12 +332,82 @@ describe("PATCH /api/repos/:id", () => {
     app = await buildTestApp();
   });
 
+  it("rejects invalid pod scopes and keeps changes admin-only", async () => {
+    mockGetRepo.mockResolvedValue(mockRepoData);
+    const url = "/api/repos/repo-1";
+    const invalid = await app.inject({ method: "PATCH", url, payload: { podScope: "typo" } });
+    expect(invalid.statusCode).toBe(400);
+    const member = await buildRouteTestApp(repoRoutes, {
+      user: { id: "m", workspaceId: "ws-1", workspaceRole: "member" },
+    });
+    const denied = await member.inject({ method: "PATCH", url, payload: { podScope: "run" } });
+    expect(denied.statusCode).toBe(403);
+    expect(mockUpdateRepo).not.toHaveBeenCalled();
+    await member.close();
+  });
+
+  it("accepts and clears admin worktree commands without logging their contents", async () => {
+    mockGetRepo.mockResolvedValue(mockRepoData);
+    mockUpdateRepo.mockResolvedValue(mockRepoData);
+    for (const worktreeSetup of [{ commands: "npm ci --ignore-scripts", reviews: true }, null]) {
+      const res = await app.inject({
+        method: "PATCH",
+        url: "/api/repos/repo-1",
+        payload: { worktreeSetup },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(mockUpdateRepo).toHaveBeenLastCalledWith("repo-1", { worktreeSetup });
+      expect(JSON.stringify(logAction.mock.calls)).not.toContain("npm ci");
+    }
+  });
+
+  it.each([
+    { commands: "   " },
+    { commands: "x".repeat(20_001) },
+    { commands: "x", reviews: "yes" },
+  ])("rejects invalid worktree setup %#", async (worktreeSetup) => {
+    mockGetRepo.mockResolvedValue(mockRepoData);
+    const res = await app.inject({
+      method: "PATCH",
+      url: "/api/repos/repo-1",
+      payload: { worktreeSetup },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(mockUpdateRepo).not.toHaveBeenCalled();
+  });
+
+  it("restricts worktree setup to workspace administrators", async () => {
+    const member = await buildRouteTestApp(repoRoutes, {
+      user: { id: "m", workspaceId: "ws-1", workspaceRole: "member" },
+    });
+    const res = await member.inject({
+      method: "PATCH",
+      url: "/api/repos/repo-1",
+      payload: { worktreeSetup: { commands: "npm ci" } },
+    });
+    expect(res.statusCode).toBe(403);
+    expect(mockUpdateRepo).not.toHaveBeenCalled();
+    await member.close();
+  });
+
   it("rejects enabling the unsupported credential-isolation proxy", async () => {
     mockGetRepo.mockResolvedValue(mockRepoData);
     const res = await app.inject({
       method: "PATCH",
       url: "/api/repos/repo-1",
       payload: { secretProxy: true },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(mockUpdateRepo).not.toHaveBeenCalled();
+  });
+
+  it("asks for the confirmation before turning auto-merge on while the switch is on", async () => {
+    mockGetRepo.mockResolvedValue(mockRepoData);
+    mockMergeConfirmationRequired.mockResolvedValueOnce(true);
+    const res = await app.inject({
+      method: "PATCH",
+      url: "/api/repos/repo-1",
+      payload: { autoMerge: true },
     });
     expect(res.statusCode).toBe(400);
     expect(mockUpdateRepo).not.toHaveBeenCalled();

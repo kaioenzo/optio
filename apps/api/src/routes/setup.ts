@@ -1,5 +1,7 @@
+import { githubRepoApiUrl } from "../services/git-platform/github-url.js";
 import { parseRepoUrl as parsePlatformRepoUrl, resolveRepoPlatform } from "@optio/shared";
 import { getGitToken, isTrustedGitHost } from "../services/git-token-service.js";
+import { scopeToRepo } from "../services/shared-git-token-policy.js";
 import { createGitPlatform } from "../services/git-platform/index.js";
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 import type { ZodTypeProvider } from "fastify-type-provider-zod";
@@ -139,12 +141,14 @@ export async function setupRoutes(rawApp: FastifyInstance) {
       // Claude Vertex AI is detected by Claude-specific GCP project secret
       const hasClaudeVertexAi = secretNames.includes("CLAUDE_VERTEX_PROJECT_ID");
 
-      const hasCodexAppServer = secretNames.includes("CODEX_APP_SERVER_URL");
-
       const hasCopilotToken = secretNames.includes("COPILOT_GITHUB_TOKEN");
 
       const hasOpencodeBaseUrl = secretNames.includes("OPENCODE_DEFAULT_BASE_URL");
-      const opencodeConfigured = hasAnthropicKey || hasOpenAIKey || hasOpencodeBaseUrl;
+      // An OpenCode Zen / Go key signs OpenCode in by itself (the wizard's
+      // "Use OpenCode Zen / Go API key" option stores nothing else).
+      const hasOpencodeKey = secretNames.includes("OPENCODE_API_KEY");
+      const opencodeConfigured =
+        hasAnthropicKey || hasOpenAIKey || hasOpencodeKey || hasOpencodeBaseUrl;
 
       const hasGeminiKey = secretNames.includes("GEMINI_API_KEY");
       // Vertex AI mode is signaled by GOOGLE_CLOUD_PROJECT (written by the
@@ -160,10 +164,10 @@ export async function setupRoutes(rawApp: FastifyInstance) {
         usingSubscription ||
         hasOauthToken ||
         hasClaudeVertexAi ||
-        hasCodexAppServer ||
         hasCopilotToken ||
         hasGeminiKey ||
         hasGeminiVertexAi ||
+        hasOpencodeKey ||
         hasOpencodeBaseUrl ||
         hasCursorKey;
 
@@ -176,7 +180,12 @@ export async function setupRoutes(rawApp: FastifyInstance) {
 
       // Runtime health is a separate step for the wizard; it must not gate
       // isSetUp, or a container-runtime blip traps users in the wizard.
-      const isSetUp = hasAnyAgentKey && hasGitToken;
+      // Keep an already-configured installation reachable during migration.
+      // Otherwise SetupCheck redirects everyone (including non-admins) away
+      // from Settings and Local. The old URL is never a usable agent key.
+      const legacyCodexSetup =
+        secretNames.includes("CODEX_APP_SERVER_URL") && secretNames.includes("CODEX_AUTH_MODE");
+      const isSetUp = (hasAnyAgentKey || legacyCodexSetup) && hasGitToken;
 
       reply.send({
         isSetUp,
@@ -188,7 +197,6 @@ export async function setupRoutes(rawApp: FastifyInstance) {
             label: "Claude credentials",
           },
           openaiKey: { done: hasOpenAIKey, label: "OpenAI API key" },
-          codexAppServer: { done: hasCodexAppServer, label: "Codex app-server" },
           copilotToken: { done: hasCopilotToken, label: "GitHub Copilot token" },
           opencodeConfigured: {
             done: opencodeConfigured,
@@ -709,11 +717,17 @@ export async function setupRoutes(rawApp: FastifyInstance) {
                   "A deployment operator must list this host in GITHUB_HOSTS / GITLAB_HOSTS before using stored credentials.",
               });
             }
-            platformToken = await getGitToken(ri.platform, {
-              userId: req.user?.id,
-              workspaceId: req.user?.workspaceId ?? null,
-              host: ri.host,
-            }).catch(() => null);
+            platformToken = await getGitToken(
+              ri.platform,
+              await scopeToRepo(
+                {
+                  userId: req.user?.id,
+                  workspaceId: req.user?.workspaceId ?? null,
+                  host: ri.host,
+                },
+                repoUrl,
+              ),
+            ).catch(() => null);
           }
           if (!platformToken) {
             return reply.send({ valid: false, error: `No ${ri.platform} token configured` });
@@ -737,7 +751,12 @@ export async function setupRoutes(rawApp: FastifyInstance) {
         if (!parsed || parsed.host !== "github.com") {
           return reply.send({ valid: false, error: "Could not parse GitHub repo from URL" });
         }
-        const { owner, repo } = parsed;
+        let metadataUrl: string;
+        try {
+          metadataUrl = githubRepoApiUrl(parsed);
+        } catch {
+          return reply.send({ valid: false, error: "Invalid GitHub repository name" });
+        }
         const headers: Record<string, string> = { "User-Agent": "Optio" };
         let repoToken: string | null = token ?? null;
         if (!repoToken) repoToken = await retrieveSecret("GITHUB_TOKEN").catch(() => null);
@@ -746,7 +765,7 @@ export async function setupRoutes(rawApp: FastifyInstance) {
         }
         if (repoToken) headers["Authorization"] = `Bearer ${repoToken}`;
 
-        const res = await fetch(`https://api.github.com/repos/${owner}/${repo}`, { headers });
+        const res = await fetch(metadataUrl, { headers, redirect: "error" });
         if (res.ok) {
           const data = (await res.json()) as {
             full_name: string;

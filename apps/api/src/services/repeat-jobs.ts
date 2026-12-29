@@ -21,6 +21,8 @@ import { logger } from "../logger.js";
  * boot-time cleanup keeps exactly these.
  */
 export const REPEAT_SCHEDULERS = {
+  "notify-housekeeping": ["notify-housekeeping.tick"],
+  "directory-sync": ["directory-sync.tick"],
   "trigger-delivery": ["trigger-delivery.drain"],
   "pr-watcher": ["pr-watcher.check-prs"],
   "external-pr-review": ["external-pr-review.poll-external-prs"],
@@ -43,6 +45,9 @@ export type RepeatSchedulerId = (typeof REPEAT_SCHEDULERS)[RepeatQueueName][numb
 export const REPEAT_QUEUE_NAMES: readonly RepeatQueueName[] = Object.keys(
   REPEAT_SCHEDULERS,
 ) as RepeatQueueName[];
+
+/** BullMQ keeps every finished job by default; a tick every few seconds fills Redis. */
+const TICK_RETENTION = { removeOnComplete: { count: 10 }, removeOnFail: { count: 50 } };
 
 /** The job name a scheduler's ticks carry (`<queue>.<tick>` → `<tick>`). */
 export function repeatJobName(id: RepeatSchedulerId): string {
@@ -70,7 +75,7 @@ export async function scheduleRepeat(
     await queue.upsertJobScheduler(
       id,
       { every: everyMs, startDate: Date.now() + everyMs },
-      { name: repeatJobName(id), data: {}, opts },
+      { name: repeatJobName(id), data: {}, opts: { ...TICK_RETENTION, ...opts } },
     );
   } catch (err) {
     logger.error({ err, scheduler: id, everyMs }, "Could not register repeat job scheduler");

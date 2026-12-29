@@ -158,7 +158,7 @@ questions:
     group: Network
   - variable: updates.check
     label: Check for Optio updates
-    description: Asks ghcr.io for newer releases and shows an Update button that pulls the new images from ghcr.io, outside this form. Turn it on only when the cluster can reach ghcr.io; otherwise upgrade here.
+    description: Asks api.github.com for the latest published Optio release. The preview is read-only. Keep this off when updates are managed here.
     type: boolean
     default: false
     group: Network
@@ -240,7 +240,7 @@ questions:
     group: Images
   - variable: redis.image.tag
     label: Redis image tag
-    description: The package's is 7.4.11-alpine.
+    description: The package's is 7.4.12-alpine3.22.
     type: string
     group: Images
   - variable: agent.envoyProxy.image.tag
@@ -275,6 +275,18 @@ questions:
     type: storageclass
     group: Storage
 
+  - variable: agentPolicy.builtInRules
+    label: Built-in agent deny rules
+    description: Write the built-in deny rules (secrets in the checkout, force pushes, curl | sh) into every agent run's Claude Code managed settings, in every workspace (docs/agent-policy.md). Off by default.
+    type: boolean
+    default: false
+    group: Advanced
+  - variable: agent.runtimeClassName
+    label: Agent RuntimeClass
+    description: The Kubernetes RuntimeClass every agent pod runs under, such as gvisor or kata. It must exist in the cluster. Empty means the cluster's default runtime.
+    type: string
+    default: ""
+    group: Advanced
   - variable: namespace
     label: Namespace
     description: Must be the namespace you install into above; Optio's objects go here.

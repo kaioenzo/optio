@@ -8,12 +8,14 @@ import {
   parsePrUrl,
   parseRepoUrl,
 } from "@optio/shared";
+import { isPromptPruned } from "./pruned-run.js";
 import * as taskService from "./task-service.js";
 import { getGitPlatformForRepo } from "./git-token-service.js";
 import { taskQueue } from "../workers/task-worker.js";
 import { logger } from "../logger.js";
 import { resolveReviewConfig } from "./review-config.js";
 import * as optioSettingsService from "./optio-settings-service.js";
+import { planReviewRun, withReviewDepth } from "./review-defaults.js";
 
 /**
  * Fetch PR description, reviews, and comments to give the
@@ -80,18 +82,45 @@ async function fetchPrContext(
   return result;
 }
 
-/**
- * Launch a review agent for a task that has an open PR.
- */
-export async function launchReview(parentTaskId: string): Promise<string> {
+type ReviewTask = Pick<
+  NonNullable<Awaited<ReturnType<typeof taskService.getTask>>>,
+  | "id"
+  | "parentTaskId"
+  | "workspaceId"
+  | "ownerUserId"
+  | "repoUrl"
+  | "agentType"
+  | "metadata"
+  | "prompt"
+>;
+
+async function reviewInputs(parentTaskId: string, existing?: ReviewTask) {
   const parentTask = await taskService.getTask(parentTaskId);
   if (!parentTask) throw new Error("Parent task not found");
+  if (
+    existing &&
+    (existing.workspaceId !== parentTask.workspaceId ||
+      existing.ownerUserId !== parentTask.ownerUserId ||
+      existing.repoUrl !== parentTask.repoUrl ||
+      isPromptPruned(parentTask))
+  )
+    throw new Error("Review parent no longer available");
   if (!parentTask.prUrl) throw new Error("Parent task has no PR");
 
   // Parse PR number from URL (works for both GitHub and GitLab)
   const parsed = parsePrUrl(parentTask.prUrl);
   if (!parsed) throw new Error("Cannot parse PR number from URL");
-  const { owner, repo, prNumber } = parsed;
+  if (existing) {
+    // Older review subtasks only recorded the number in the generated summary.
+    const target = existing.metadata?.reviewPrUrl;
+    const oldNumber = /^Review PR #(\d+) for: /.exec(existing.prompt)?.[1];
+    if (
+      (target != null && target !== parentTask.prUrl) ||
+      (target == null && Number(oldNumber) !== parsed.prNumber)
+    ) {
+      throw new Error("The parent task's pull request changed. Start a new review.");
+    }
+  }
 
   // Get repo config
   const { getRepoByUrl } = await import("./repo-service.js");
@@ -104,35 +133,31 @@ export async function launchReview(parentTaskId: string): Promise<string> {
     .getSettings(parentTask.workspaceId ?? null)
     .catch(() => null);
   const review = resolveReviewConfig({
-    repoReviewAgentType: repoConfig?.reviewAgentType ?? null,
+    repoReviewAgentType: existing?.agentType ?? repoConfig?.reviewAgentType ?? null,
     repoDefaultAgentType: repoConfig?.defaultAgentType ?? null,
     repoReviewModel: repoConfig?.reviewModel ?? null,
     globalDefaultReviewAgentType: globalSettings?.defaultReviewAgentType ?? null,
     globalDefaultReviewModel: globalSettings?.defaultReviewModel ?? null,
   });
-
-  // Fetch PR context using platform abstraction
-  const prContextPromise = fetchPrContext(
-    parentTask.repoUrl,
-    prNumber,
-    parentTask.ownerUserId ?? null,
-    parentTask.workspaceId ?? null,
-  );
-
-  // Create the review task as a subtask
-  const { createSubtask } = await import("./subtask-service.js");
-
-  const subtask = await createSubtask({
-    parentTaskId,
-    title: `Review: ${parentTask.title}`,
-    prompt: `Review PR #${prNumber} for: ${parentTask.title}`,
-    taskType: "review",
-    blocksParent: true,
-    agentType: review.agentType,
+  // How deep the review goes (the work's own ask, the repo's, the
+  // workspace's), its test command and turn budget (review-defaults.ts).
+  const plan = planReviewRun({
+    repo: repoConfig,
+    workspace: globalSettings,
+    work: parentTask.settings ?? null,
   });
 
-  const reviewTask = subtask;
+  return { parentTask, parsed, repoConfig, review, plan };
+}
 
+async function renderReview({
+  parentTask,
+  parsed,
+  repoConfig,
+  review,
+  plan,
+}: Awaited<ReturnType<typeof reviewInputs>>) {
+  const { owner, repo, prNumber } = parsed;
   // Build the review prompt
   const reviewTemplate =
     repoConfig?.reviewPromptTemplate ??
@@ -146,20 +171,27 @@ export async function launchReview(parentTaskId: string): Promise<string> {
   const isGitLab = parsedRepo?.platform === "gitlab";
   const isCodeCommit = parsedRepo?.platform === "codecommit";
 
-  const renderedPrompt = renderPromptTemplate(reviewTemplate, {
+  const rendered = renderPromptTemplate(reviewTemplate, {
     PR_NUMBER: String(prNumber),
     TASK_FILE: REVIEW_TASK_FILE_PATH,
     REPO_NAME: repoName,
     TASK_TITLE: shellSafeTitle(parentTask.title),
-    TEST_COMMAND: repoConfig?.testCommand ?? "",
+    TEST_COMMAND: plan.testCommand,
+    ...plan.vars,
     GIT_PLATFORM_GITLAB: isGitLab ? "true" : "",
     GIT_PLATFORM_CODECOMMIT: isCodeCommit ? "true" : "",
     CODECOMMIT_REPO: isCodeCommit ? (parsedRepo?.repo ?? "") : "",
     BASE_BRANCH: parentTask.repoBranch ?? repoConfig?.defaultBranch ?? "main",
   });
+  const renderedPrompt = withReviewDepth(rendered, plan);
 
   // Build review context file with enriched PR data
-  const prContext = await prContextPromise;
+  const prContext = await fetchPrContext(
+    parentTask.repoUrl,
+    prNumber,
+    parentTask.ownerUserId ?? null,
+    parentTask.workspaceId ?? null,
+  );
 
   const reviewContextParts = [
     `# Review Context`,
@@ -193,21 +225,66 @@ export async function launchReview(parentTaskId: string): Promise<string> {
 
   const reviewContext = reviewContextParts.join("\n");
 
+  return {
+    renderedPrompt,
+    taskFileContent: reviewContext,
+    taskFilePath: REVIEW_TASK_FILE_PATH,
+    model: review.model,
+    maxTurnsReview: plan.maxTurnsReview,
+  };
+}
+
+/** Restore only a launchReview job. Manual review subtasks supply their own instructions. */
+export async function restoreReviewOverride(task: ReviewTask) {
+  if (task.metadata?.reviewPrUrl == null) {
+    // Older generated reviews have no pinned URL. Their durable transition
+    // distinguishes them from user-written prompts, even identical ones.
+    const events = await taskService.getTaskEvents(task.id);
+    if (
+      !events.some(
+        (e) =>
+          e.trigger === "review_requested" &&
+          e.fromState === TaskState.PENDING &&
+          e.toState === TaskState.QUEUED,
+      )
+    ) {
+      return undefined;
+    }
+  }
+  if (!task.parentTaskId) throw new Error("Review task has no parent");
+  return renderReview(await reviewInputs(task.parentTaskId, task));
+}
+
+/**
+ * Launch a review agent for a task that has an open PR.
+ */
+export async function launchReview(parentTaskId: string): Promise<string> {
+  const inputs = await reviewInputs(parentTaskId);
+  const {
+    parentTask,
+    parsed: { prNumber },
+    review,
+  } = inputs;
+  // Create the review task as a subtask
+  const { createSubtask } = await import("./subtask-service.js");
+
+  const reviewTask = await createSubtask({
+    parentTaskId,
+    title: `Review: ${parentTask.title}`,
+    prompt: `Review PR #${prNumber} for: ${parentTask.title}`,
+    taskType: "review",
+    reviewPrUrl: parentTask.prUrl ?? undefined,
+    blocksParent: true,
+    agentType: review.agentType,
+  });
+
+  const reviewOverride = await renderReview(inputs);
+
   // Queue the review task
   await taskService.transitionTask(reviewTask.id, TaskState.QUEUED, "review_requested");
   await taskQueue.add(
     "process-task",
-    {
-      taskId: reviewTask.id,
-      // Override the prompt and task file for the review
-      reviewOverride: {
-        renderedPrompt,
-        taskFileContent: reviewContext,
-        taskFilePath: REVIEW_TASK_FILE_PATH,
-        // Agent-agnostic model field — read by the worker for any review agent.
-        model: review.model,
-      },
-    },
+    { taskId: reviewTask.id, reviewOverride },
     {
       jobId: `${reviewTask.id}`,
       priority: 10, // Reviews are high priority

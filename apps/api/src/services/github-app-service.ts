@@ -1,6 +1,7 @@
 import type { Signer } from "./crypto/signer.js";
 import { Rs256Signer } from "./crypto/signer.js";
 import { logger } from "../logger.js";
+import { noteCredentialUse } from "./run-credentials.js";
 
 // A per-instance cache of installation tokens (an hour long; GitHub mints
 // as many as are asked for and rotates nothing), so every API instance
@@ -27,12 +28,13 @@ let _appSigner: Signer | null = null;
 function loadAppSigner(): Signer {
   if (_appSigner) return _appSigner;
 
+  // GITHUB_APP_JWT_ALG has one usable value. GitHub accepts only RS256 for an
+  // App JWT, so any other setting throws here.
   const alg = process.env.GITHUB_APP_JWT_ALG ?? "RS256";
   switch (alg) {
     case "RS256":
       _appSigner = new Rs256Signer(process.env.GITHUB_APP_PRIVATE_KEY!);
       break;
-    // Future: case "ML-DSA-65": _appSigner = new MlDsa65Signer(); break;
     default:
       throw new Error(`Unsupported GitHub App JWT algorithm: ${alg}`);
   }
@@ -80,6 +82,23 @@ export interface InstallationRepo {
  * be prompt-injected, is given — never the whole installation.
  */
 export async function getInstallationToken(repo?: InstallationRepo): Promise<string> {
+  const token = await installationToken(repo);
+  // Inside a run: the installation it was given a token of.
+  noteCredentialUse({
+    kind: "github-app",
+    scope: "deployment",
+    name: githubAppCredentialName(),
+    value: token,
+  });
+  return token;
+}
+
+/** How run records name the GitHub App installation. */
+function githubAppCredentialName(): string {
+  return `GitHub App installation ${process.env.GITHUB_APP_INSTALLATION_ID ?? ""}`.trim();
+}
+
+async function installationToken(repo?: InstallationRepo): Promise<string> {
   const installationId = process.env.GITHUB_APP_INSTALLATION_ID!;
   const key = `${installationId}:${repo ? `${repo.owner}/${repo.name}`.toLowerCase() : "*"}`;
   const cached = cachedTokens.get(key);

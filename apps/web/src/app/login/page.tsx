@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import type { PublicSignInProvider } from "@optio/shared";
 import { api } from "@/lib/api-client";
+import { signInPath } from "@/lib/sign-in-path";
 import { Loader2, KeyRound } from "lucide-react";
 import { OptioMark } from "@/components/optio-mark";
 import { LdapLoginForm } from "@/components/ldap-login-form";
@@ -53,6 +54,10 @@ const ERROR_MESSAGES: Record<string, string> = {
   unverified_email:
     "Your email address isn't verified with the sign-in provider, so it can't be checked against the allowed domains.",
   provider_error: "The sign-in provider refused the request. Please try again.",
+  group_not_allowed: "Your account isn't in a group allowed to use Optio",
+  // A disabled account (docs/directory-sync.md).
+  account_disabled:
+    "Your Optio account is disabled. Ask an Optio administrator if you should still have access.",
   auth_failed:
     "Sign-in failed. Please try again; if it keeps failing, ask your administrator to test the sign-in settings.",
 };
@@ -132,7 +137,7 @@ export default function LoginPage() {
             {redirects.map((provider) => (
               <a
                 key={provider.name}
-                href={`/api/auth/${provider.name}/login`}
+                href={signInPath(provider.name)}
                 className="flex items-center justify-center gap-3 w-full px-4 py-3 rounded-lg border border-border bg-bg-card text-sm font-medium hover:bg-bg-hover transition-colors"
               >
                 {PROVIDER_ICONS[provider.name] ?? <KeyRound className="w-5 h-5" />}

@@ -26,14 +26,32 @@ updates:
       include: scope
 
   # The pnpm workspace: minor and patch bumps in one PR, each major on its own.
+  #
+  # A 0.x package's "minor" is its breaking release (0.8 -> 0.9 is what 1 -> 2 is elsewhere), and a
+  # group's `update-types` only knows major / minor / patch, so 0.x packages are kept out of the
+  # shared PR by name. A dependency goes to the first group it matches:
+  #   - a family that only works when every member moves together gets its own group, for every
+  #     update type (OpenTelemetry's 0.x packages pair with its 1.x / 2.x ones; the xterm addons
+  #     are built for one @xterm/xterm generation; drizzle-kit reads drizzle-orm's schema);
+  #   - a lone 0.x package is listed in `exclude-patterns` and gets a PR of its own.
+  # When adding a dependency whose version starts with `0.`, add it to one of the two.
   - package-ecosystem: npm
     directory: /
     schedule:
       interval: weekly
       day: monday
     groups:
+      opentelemetry:
+        patterns: ["@opentelemetry/*"]
+      xterm:
+        patterns: ["@xterm/*"]
+      drizzle:
+        patterns: ["drizzle-orm", "drizzle-kit"]
       minor-and-patch:
         patterns: ["*"]
+        exclude-patterns:
+          - "@xmldom/xmldom"
+          - "lucide-react"
         update-types: ["minor", "patch"]
     open-pull-requests-limit: 5
     cooldown:
@@ -72,6 +90,12 @@ updates:
     groups:
       base-images:
         patterns: ["*"]
+    # Ubuntu stays on the LTS the images pin (24.04): no interim releases (24.10, 25.04, 25.10).
+    # A move to the next LTS is made by hand, since the same pin is the UBUNTU_IMAGE default of
+    # Dockerfile.agent and images/base.Dockerfile, which Dependabot cannot bump.
+    ignore:
+      - dependency-name: ubuntu
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
     open-pull-requests-limit: 2
     commit-message:
       prefix: build

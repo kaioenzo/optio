@@ -4,7 +4,7 @@
  * project / group webhooks, Jira Cloud webhooks, Sentry integration
  * webhooks). GitHub deliveries arrive at the existing `/api/webhooks/github`
  * receiver in routes/tickets.ts, which fans out to GitHub event triggers the
- * same way; Pylon, Alertmanager and Datadog deliveries, which aren't signed,
+ * same way; Pylon, Alertmanager, Datadog and Jenkins deliveries, which aren't signed,
  * go to `/api/hooks/<type>/:triggerId` in routes/hooks.ts.
  *
  * These endpoints are public (no session), verified purely by the provider's
@@ -19,6 +19,7 @@ import { z } from "zod";
 import { acceptTriggerEvent } from "../services/trigger-delivery.js";
 import { logger } from "../logger.js";
 import { claimInboundDelivery } from "../services/inbound-delivery-service.js";
+import { acceptGitLabMention } from "../services/gitlab-bot/ingress.js";
 import { ErrorResponseSchema } from "../schemas/common.js";
 import { receiverFor } from "../services/feature-guard.js";
 import {
@@ -228,6 +229,9 @@ export async function eventIngressRoutes(rawApp: FastifyInstance) {
           invalidatePrInboxRepo(project.data.project.web_url);
         }
       }
+      // A comment mentioning Optio's GitLab bot, when it is on
+      // (services/gitlab-bot/, docs/gitlab-bot.md; off by default).
+      await acceptGitLabMention(req.body, typeof deliveryId === "string" ? deliveryId : undefined);
 
       const event = normalizeGitLabEvent(req.body);
       if (!event) return reply.status(200).send({ ok: true });

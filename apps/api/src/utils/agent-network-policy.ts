@@ -1,6 +1,11 @@
 import { isIP } from "node:net";
 
-/** Keep public destinations aligned with helm/optio/templates/network-policy.yaml. */
+/**
+ * Keep public destinations aligned with helm/optio/templates/network-policy.yaml.
+ * No IPv4-mapped range (`::ffff:0:0/96`) among the IPv6 exceptions: Kubernetes
+ * reads it as IPv4 and refuses the whole policy, and a connection to a mapped
+ * address leaves the pod as IPv4, which the first block decides.
+ */
 const PUBLIC_NETWORK_PEERS = [
   {
     ipBlock: {
@@ -24,7 +29,6 @@ const PUBLIC_NETWORK_PEERS = [
       except: [
         "::/128",
         "::1/128",
-        "::ffff:0:0/96",
         "64:ff9b::/96",
         "100::/64",
         "fc00::/7",
@@ -36,12 +40,18 @@ const PUBLIC_NETWORK_PEERS = [
   },
 ];
 
-/** A restricted repo's policy must not grant namespace-wide access: policies add permissions. */
+/**
+ * A restricted repo's policy must not grant namespace-wide access: policies add permissions.
+ * For the same reason, with the chart's agent egress allowlist on
+ * (`publicHttps: false`, docs/agent-policy.md) it adds no public HTTPS rule
+ * of its own, which would reopen what the allowlist closed.
+ */
 export function restrictedAgentNetworkPolicy(
   podName: string,
   namespace: string,
   apiPort: number,
   additionalDeniedCidrs: unknown = [],
+  opts: { publicHttps?: boolean } = {},
 ) {
   const publicPeers = PUBLIC_NETWORK_PEERS.map(({ ipBlock }) => ({
     ipBlock: { ...ipBlock, except: [...ipBlock.except] },
@@ -86,7 +96,9 @@ export function restrictedAgentNetworkPolicy(
             { protocol: "TCP", port: 53 },
           ],
         },
-        { to: publicPeers, ports: [{ protocol: "TCP", port: 443 }] },
+        ...(opts.publicHttps === false
+          ? []
+          : [{ to: publicPeers, ports: [{ protocol: "TCP", port: 443 }] }]),
         {
           to: [
             {

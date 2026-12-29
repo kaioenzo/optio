@@ -12,10 +12,42 @@ export interface ClassifiedError {
   recovery?: "claude-token" | "github-token" | "github-permission" | "rate-limit";
 }
 
+// Job provisioning and reconciliation both recognize this permanent setup
+// error, without changing the retry policy for other kinds of failures.
+const DUPLICATE_MCP_NAME = /^Duplicate MCP name(?: "[^"]{1,24}")? from [^.\n]+\./;
+
+export function isDuplicateMcpNameError(message: string | null | undefined): boolean {
+  return !!message && DUPLICATE_MCP_NAME.test(message);
+}
+
+const CODEX_RECOVERY =
+  "Pick an OpenAI API key or Bedrock in Who, or use My machine. For the pod default, set OPENAI_API_KEY and change CODEX_AUTH_MODE to api-key.";
+const CODEX_LEGACY = "Codex pods no longer support app-server sign-in.";
+const CODEX_INVALID = "Codex pod sign-in mode is unreadable or unsupported.";
+export const CODEX_APP_SERVER_ERROR = CODEX_LEGACY + " " + CODEX_RECOVERY;
+export const CODEX_AUTH_MODE_ERROR = CODEX_INVALID + " " + CODEX_RECOVERY;
+
+// Provisioning errors can be persisted with their exception name.
+const CODEX_SIGN_IN_ERROR =
+  /^(?:(?:AgentCredentialError|Error): )?Codex (?:pods no longer support app-server sign-in|pod sign-in mode is unreadable or unsupported)\./;
+export function isCodexSignInError(message: string | null | undefined): boolean {
+  return !!message && CODEX_SIGN_IN_ERROR.test(message);
+}
+
 const ERROR_PATTERNS: Array<{
   pattern: RegExp;
   classify: (match: RegExpMatchArray) => ClassifiedError;
 }> = [
+  {
+    pattern: DUPLICATE_MCP_NAME,
+    classify: (match) => ({
+      category: "agent",
+      title: "Duplicate MCP name",
+      description: match[0],
+      remedy: "Rename one in Connections or turn one off for this work.",
+      retryable: false,
+    }),
+  },
   // ── GitHub write-path failures ──────────────────────────────────────────
   // Must precede the generic rate-limit rule and the LLM auth rule. Scoped to
   // the verified `GitHub API error <status>: <body>` wrapper that GitHubPlatform
@@ -69,6 +101,25 @@ const ERROR_PATTERNS: Array<{
       recovery: "github-permission",
     }),
   },
+  // An agent policy is set (docs/agent-policy.md) but the agent image has no
+  // /etc/claude-code the agent user may write: the run stops rather than
+  // start Claude Code without its deny rules.
+  {
+    pattern: /Permission denied: '\/etc\/claude-code/,
+    classify: () => ({
+      category: "image",
+      title: "Agent image can't take the agent policy",
+      description:
+        "Optio couldn't write the agent policy's deny rules into the pod " +
+        "(/etc/claude-code/managed-settings.json), so the run stopped instead of starting " +
+        "without them. The agent image has no /etc/claude-code the agent user can write.",
+      remedy:
+        "Use agent images built from this release (they create /etc/claude-code for the " +
+        "agent user), or add `RUN mkdir -p /etc/claude-code && chown agent:agent " +
+        "/etc/claude-code` to a custom image. Running repo pods pick it up once they are replaced.",
+      retryable: false,
+    }),
+  },
   {
     pattern: /ErrImageNeverPull|InvalidImageName/i,
     classify: (match) => {
@@ -104,6 +155,18 @@ const ERROR_PATTERNS: Array<{
       remedy:
         "Check the Cluster page for pod status and events. Common causes:\n- Image not built (run docker build)\n- Insufficient cluster resources\n- Node scheduling issues",
       retryable: true,
+    }),
+  },
+  // Codex configuration errors mention OPENAI_API_KEY in their remedy. Do
+  // not treat them as transient auth errors or offer the Claude paste form.
+  {
+    pattern: CODEX_SIGN_IN_ERROR,
+    classify: (match) => ({
+      category: "agent",
+      title: "Codex sign-in needs an update",
+      description: match[0].includes("app-server") ? CODEX_LEGACY : CODEX_INVALID,
+      remedy: CODEX_RECOVERY,
+      retryable: false,
     }),
   },
   // A missing required secret is a configuration error, not a transient one —
@@ -164,6 +227,19 @@ const ERROR_PATTERNS: Array<{
         "Or re-run 'claude setup-token' to go through the setup flow again.\n" +
         "Retry the failed tasks after updating the token.",
       retryable: true,
+    }),
+  },
+  // OpenCode takes any one of several provider keys, so no single name is
+  // "not found": the same configuration error as a missing secret, and as
+  // permanent (retrying without adding a key fails identically).
+  {
+    pattern: /OpenCode needs one of ([\w, ]+ or \w+) as a secret/,
+    classify: (match) => ({
+      category: "auth",
+      title: "OpenCode has no provider key",
+      description: `OpenCode needs one provider key to run and none of ${match[1]} is stored. Retrying without adding one will fail again.`,
+      remedy: `Go to Secrets and add one of ${match[1]} (or set a custom OpenCode base URL), then retry the task.`,
+      retryable: false,
     }),
   },
   {

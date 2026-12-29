@@ -7,6 +7,391 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.30.0] - 2026-12-20
+
+### Added
+
+- Inspect native subagents from Optio Agent, including nested status, reported usage and saved child transcripts.
+- Configure Streamable HTTP MCP servers and use Linear’s official service with existing Linear connections. Update agent images alongside the API.
+- Map sign-in groups to workspace roles and optionally provision people with LDAP directory sync or SCIM. Automatic organization joining and directory sync start off.
+- Choose email or chat webhook notifications with retries. SMTP requires a verified TLS connection. Opt in to ticket updates and GitHub or GitLab bot mentions. Configure comment delivery and a bot account before enabling mentions.
+- Set review depth and optionally require auto-merge confirmation. Filter and export audit events. History pruning requires an explicit retention setting.
+- Pause new work across a deployment or confirm a separate stop that cancels queued work and ends running sessions. Configure pod policies, shared Git credential scope, credential-use recording and log redaction.
+
+### Upgrade notes
+
+- Configure GitHub Enterprise hosts using `GITHUB_HOSTS` or `OPTIO_GITHUB_HOSTS`. GitHub.com needs no extra configuration.
+- GitHub comment filters use RE2 syntax. Update existing `bodyMatches` expressions that depend on JavaScript-only features such as lookahead.
+- New and rotated self-secret webhook tokens use salted scrypt verification. Existing tokens continue to work until rotated.
+
+### Fixed
+
+- Choose **Wait for me** on iOS and Android for manual pod chats across supported runtimes with or without a repository. Send the first message after opening the session.
+- Skip zero averages when checking analytics for cost anomalies.
+
+## [0.29.3] - 2026-12-18
+
+### Security
+
+- Updated Node.js to 26.15.1 across service images, agent images, development, CI and the offline kit. Rebuild or upgrade images and replace running pods to pick up the patched runtime.
+- Updated the GitLab CLI bundled in agent images from 1.91.0 to 1.140.0.
+
+## [0.29.2] - 2026-12-18
+
+### Changed
+
+- The web and iOS subagent pickers show each agent’s status, model, tool calls, token counts, activity span and estimated cost when available. Parent links make it easier to follow nested work, and the web sidebar uses a more compact layout (#1048).
+
+### Fixed
+
+- On iOS, tapping anywhere on a session row in Work, including the timestamp, opens the session. Closing one pane in Duo keeps navigation controls available in the remaining session (#1041).
+
+### Security
+
+- Updated the workspace Vite override to 7.3.8 to address GHSA-p4f5-76q4-ffq7 (#1041).
+
+## [0.29.1] - 2026-12-16
+
+### Added
+
+- Switch between Chat and the live Codex or Claude Code terminal during interactive repository pod turns. Deployments can enable this with `OPTIO_AGENT_TERMINAL=true`. Chat flags native input requests and stalled turns (#1024).
+
+### Changed
+
+- Web sessions now share navigation, pane controls and a workspace layout across work types. Pod conversations use the same chat view as Local sessions (#1019, #1021, #1022).
+- Session rows include subagent counts (#1016).
+- Updated Node.js in the operations assistant image (#996), OpenTelemetry packages (#999), the Android Kotlin and Compose toolchain and Roborazzi (#1004), and the Node.js setup action in CI (#998).
+
+### Fixed
+
+- Fresh repo pods configure the Git credential helper before the first task fetches from origin (#1012).
+- Release verification accepts Helm manifests that omit the optional top-level `mediaType` field and still checks their signed digest (#1009).
+
+### Security
+
+- Updated semver to 7.8.6 in the workspace and the Pi and OpenClaw images to fix a denial of service in version range parsing ([GHSA-rfgr-cjwv-66j6](https://github.com/advisories/GHSA-rfgr-cjwv-66j6), #1027).
+
+## [0.29.0] - 2026-12-14
+
+### Added
+
+- Open a terminal beside chat in a repository-backed pod session. Split the view or reconnect to the same checkout. Choose **Start** to send the saved prompt once. If a budget hold or cancellation interrupts startup, copy the prompt back to the draft (#1007).
+- Pair one [Optio Local](docs/optio-local.md) daemon with several deployments at once. Give each deployment separate permissions to run commands, manage starting directories or refresh a Claude access token. Pause or disconnect one without stopping work on the others. Existing users approve the `default` pairing on the next `optio local up` after upgrading the CLI (#1008).
+- The subagent picker in Work shows each agent’s status, model, parent, tool calls and token usage. The picker supports keyboard navigation and returning to the main session (#981).
+- Workspace admins can give each new repository task and PR review a [dedicated pod](docs/pod-scope.md). Choose **One per run** under **Pods → Pod scaling** or set the deployment default with Helm `agent.podScope` or `OPTIO_POD_SCOPE`. Shared pods remain the default (#803).
+- Admins can [run setup commands in fresh worktrees](docs/tasks.md) on the default branch. Review worktrees require separate opt-in. A retry that reuses a checkout keeps files such as local dependencies (#989).
+- Overview and Ask Optio can [preview an update](docs/update-manifest.md) and explain what still needs attention. Installing updates remains a manual operation (#982).
+- Stable releases include a signed manifest for verifying the Helm chart and API and web images. A separate [operation journal](docs/update-operation.md) records approval and recovery state for future assisted upgrades (#985, #988).
+
+### Security
+
+- Repository-backed pod agent sessions refuse to start a shell or an agent when they cannot enforce a repository’s network policy or legacy secret proxy. Chat shows tool activity summaries to keep raw tool inputs and results out of history (#1007).
+- When a review is required, auto-merge checks for an eligible reviewer’s explicit approval of the current commit and reads both GitHub checks and external statuses. Review-required GitLab merges stay manual (#983).
+- Changing budgets and using MCP to manage reviews require sign-in. You can still inspect accessible reviews and pull request checks with sign-in disabled (#987).
+- PR review follow-ups verify who can use the original session and credentials. Choose **Re-review** if Optio cannot verify an older session (#803).
+
+### Changed
+
+- Codex pods no longer offer app-server sign-in. [Migrate saved settings](docs/model-providers.md#migrating-codex-sign-in) to an OpenAI API key or configured provider, or run Codex on a paired machine. Optio stops on unreadable settings. Codex setup and runs no longer require Claude credentials (#992).
+- A task or review warns if Claude Code stays open and silent for a minute after a successful result. Automatic stopping is opt-in with `OPTIO_CLAUDE_RESULT_STOP_MS` (#990).
+
+### Fixed
+
+- Expand the [CI badge](docs/pull-requests.md#inspect-individual-ci-checks) on connected GitHub sessions and the primary PR in a coding task to see individual checks. With sign-in disabled, this also works for a private repository that the session knows about even if it is absent from the workspace’s repository list (#984, #986).
+- Conflicting MCP server names now stop setup with a clear error that keeps private identifiers out of logs. Resolve the conflict and retry manually (#991).
+- When two workspaces register the same repository URL, Work and pod setup use the connections assigned in the selected workspace (#993).
+
+## [0.28.0] - 2026-12-13
+
+### Security
+
+- Repo tasks and PR reviews clear inherited GitHub and GitLab token variables before applying the credentials for that run (#959).
+- New generic webhooks in the web UI get a signing key by default. Copy it before saving. After configuring existing senders, admins can [require signatures](docs/trigger-delivery.md#requiring-signatures-across-a-deployment) for all generic hooks with Helm `webhook.requireSigned: true`. Keyless deliveries then return HTTP 401.
+- Signed generic webhooks verify the exact HTTP body. Senders must sign the same bytes they send. Optio encrypts existing signing keys at startup and stores only digests of Pylon, Alertmanager, Datadog and Jenkins tokens. See [upgrade and rollback notes](docs/trigger-delivery.md#authenticating-incoming-hooks).
+- Optio Local authenticates Claude Code hooks with a separate random token for each terminal. Upgrade the CLI and restart the daemon to use it.
+- **Private Job and connection activity is visible only to its owner.** This includes actions by admins, such as deleting a private resource. The action log and activity feed also protect older entries. When a deployment admin deletes a workspace through the cross-workspace grant, the deployment log records who deleted it and the workspace's ID and name.
+- **The Optio action log and the activity feed no longer show one workspace's entries to another.** `GET /api/optio/actions` (any member) listed every entry in the deployment: other workspaces' actions, and the deployment's own entries with no workspace, such as `usage.export` from the deployment cost report, `database.restored` and `secrets.key_rotated`. It now lists the caller's current workspace's entries, and the deployment's own only for a deployment admin. The activity feed (`GET /api/activity`) showed every workspace admin, and anyone can create a workspace and be its admin, the deployment's own actions, legacy tasks with no workspace, every auth failure of the deployment's agent and git credentials, and every workspace's pod health events (pod names, repo URLs, crash messages); the system status (`GET /api/optio/system-status`, anyone signed in) listed every workspace's recent pod crashes as alerts. Pod health events now record their pod's workspace (a migration fills it in for pods that still exist) and are shown only in it; auth failures, and anything with no workspace, go to deployment admins only. Job and connection actions, which were logged without a workspace, now record it, and the migration gives existing ones whose Job, run or connection still exists their workspace back; `deployment_settings.update` is now logged as the deployment's. With auth disabled (local development) everything is still shown.
+
+### Added
+
+- Helm can read the passwords for bundled PostgreSQL and Redis from Kubernetes Secrets you already manage. Set `postgresql.auth.existingSecret` or `redis.auth.existingSecret` in your values file (#906).
+- **Prompt keywords in New work and Prompts.** Claude Code and Codex prompts highlight commands, skills and modes and flag mismatches with the selected agent or environment. Insert Claude Code's `/goal` or ask Codex to create a goal. Codex pods can now load Optio skills from their run's own home. See [Prompt keywords and goals](docs/prompt-keywords.md).
+- **GPT-6.3 Astra and Persistent reasoning effort** are available for Codex. Optio keeps GPT-6.2 Sol as its fallback model.
+- **Claim a Claude Code or Codex session you started outside Optio.** Paste the session's resume key (the id in `claude --resume <id>` or `codex resume <id>`, or the command itself) into **Claim a session** on the Work list or on a machine on the Machines page, or run `optio local claim <id>` on the machine, and Optio continues it there as an Optio Local session you can watch and chat with from the web and the apps, earlier conversation included. The machine's daemon finds the session in the agent's own transcripts and resumes it in the directory it ran in, which must be one the machine shares with Optio (the dialog offers to add it). A session that still looks open in another terminal is refused. Close it there and wait at least a minute before trying again. `POST /api/local/hosts/:id/claim`; restart `optio local up` after upgrading the CLI. Claiming into a pod is not supported yet. See "Claim a session started outside Optio" in `docs/optio-local.md`.
+- On **Work → Active**, switch between the list and a board of ongoing sessions and runs. Cards move between status columns on refresh, and the board follows your search and filters.
+- **New work** has an optional **Compact** view on the web and iOS. Switch at the top without losing the draft. Standard remains the default. The browser and iOS app each remember your choice per account.
+- **Run retention: delete old run logs, transcripts and prompts (off by default).** A deployment admin sets it on Settings → Access → Run retention: Keep forever (the default) or Delete after N days (whole days, 1 to 36500). It is deployment-wide: every workspace, private work included. The housekeeping tick then deletes the logs, Local terminal transcripts (subagents' included), session chat and review chat of work that finished more than N days ago, and clears its prompts, results and errors; the run rows, their cost, the state history, a Job run's params and the audit trail stay, and a run whose PR is still open or whose outcome is unknown (`recovery_required`) is never touched, nor is the Local terminal (transcripts, subagents, screen) of a Local task or Job run in any of those states, nor a review's chat while its PR is open. The deployment's config can set it instead (Helm `retention.runLogsDays`, `OPTIO_RUN_LOG_RETENTION_DAYS`) and then wins: Settings shows it read-only and `PUT /api/deployment-settings` answers 409. The chart renders the variable only when the value is set. Changes are deployment-admin only and recorded in the action log. A task whose prompt was removed can no longer be queued again by any path (retry, redo, resume, force-restart, a chat message, bulk retry, Slack, the controller, the PR panel): create a new task instead. See `docs/log-retention.md` (#751).
+- **A deployment-wide usage and cost report.** Deployment admins get an **All workspaces** panel on `/usage`: pick a range of whole UTC days (up to 366) and group the usage ledger by workspace, person, repository, model, agent or month, then read the table or download it as CSV. The same report is `GET /api/admin/usage/report` (JSON) and `GET /api/admin/usage/report.csv`; both take the deployment admin role alone, whatever the caller's role in the current workspace, and every CSV download is recorded in the action log. CSV cells that a spreadsheet would read as a formula are prefixed with an apostrophe. See `docs/usage.md` (#758).
+- **Deployment admins as admins of every workspace.** Settings → Access → **Admins of every workspace** (`deployment-admins.all-workspaces`; off by default) makes the deployment admins — the group managed under Sign-in → Deployment admins — admins of every workspace, including ones they aren't members of. A deployment admin turns it on there, or the deployment's config sets it (`OPTIO_DEPLOYMENT_ADMINS_ALL_WORKSPACES`, Helm `auth.deploymentAdminsAllWorkspaces`, unset by default): when config sets it, config wins — `GET /api/deployment-settings` reports `source: "config"` with `configEnv`, `PUT` refuses a change with a 409 ("Set by OPTIO_DEPLOYMENT_ADMINS_ALL_WORKSPACES in the deployment config; change it there"), and Settings shows the value greyed out. A role read on every request, never stored as a membership, so removing someone from the group or turning the switch off removes the access. Each workspace's members list shows them with their emails (`deploymentAdmins` in `GET /api/workspaces/:id/members`), its activity log records the days they act there (`workspace.deployment_admin_access`; from the web, the CLI, a token, the controller MCP or a WebSocket), and `GET /api/workspaces` marks the workspaces they reach this way (`viaDeploymentAdmin`). Removing a deployment admin is now logged too (`sign_in.deployment_admin_removed`). Membership, not the grant, still decides whose private secrets a workspace admin may delete. See `docs/sign-in.md` (#766).
+- **Expand CI checks on a pull request.** See which jobs failed, which are still running and which passed, with direct links to GitHub and GitLab jobs. Open the CI chip on Pull requests, task and review details, or a session's PR badge.
+
+### Fixed
+
+- The Compact layout keeps fields visible on smaller laptops when the form shows Local or authentication warnings (#960).
+- Tasks waiting for plan approval no longer show a failure notice or suggest recovery (#971).
+- GitHub token status and replacement use the GitHub login when the profile has no display name (#972).
+- On Android, if you lose the connection after approving a request, the app still reminds you to check Work before trying again (#973).
+- When a task cannot read the status of an open PR, its log now explains why polling paused, when it will retry and how to resolve common GitHub or GitLab access errors (#975).
+- Requeued PR reviews recover their instructions. Manual reviews keep your prompt, even without a PR. Both skip planning mode (#976).
+
+### Changed
+
+- The README shows the current web and iOS workflows. The [software factory roadmap](docs/software-factory.md) describes planned features (#958).
+- The [Optio Local guide](docs/optio-local.md) explains how to sign in to Codex on paired machines and in pods. The previous instructions referred to a command the CLI never shipped (#974).
+- The [MCP guide](docs/controller-mcp.md) explains which hosts work without authentication, when API keys require sign-in and how to use SSH forwarding (#977).
+
+## [0.27.0] - 2026-12-11
+
+### Security
+
+- The OpenClaw CLI in the agent images uses `css-what` 8.1.0 (pinned in `images/openclaw`'s `overrides`), which fixes three advisories published December 10, 2026 against 8.0.0 (GHSA-4x64-245j-54h4: raw CSS delimiters accepted and re-emitted in selectors; GHSA-2xp8-p559-r942 and GHSA-9j36-46c5-8qff: deeply nested selectors overflow the call stack when parsed or serialized). Rebuild custom agent images to pick it up.
+- Known and accepted, not fixed: two more node-tar advisories published December 7, 2026 against the `tar` 7.5.24 pinned under OpenClaw in the agent images (GHSA-5qxq-cgm8-6j7r, GHSA-343g-5v7x-x325: crafted symlink linkpaths make the async extract run out of memory). Both are fixed only in `tar` 8, which breaks `openclaw backup` under OpenClaw 2026.9.2, and no 7.x release fixes them; like the 20 accepted in 0.26.11, they matter only when OpenClaw unpacks an archive from an untrusted source. The OpenClaw image's dependency audit (`scripts/audit-openclaw-image.mjs`) now accepts these 22 and still fails on anything else.
+- **The live model list no longer lets anyone force a probe, or read the gateway from its error.** `GET /api/agents/:provider/options?refresh=true` bypassed the cache and probed the provider with the workspace's agent credential (or the deployment's) for any signed-in caller, viewers included. Forcing a fresh probe now takes a workspace admin, as `POST …/options/refresh` already did; anyone else who asks gets the ordinary, cached answer, so the Refresh button in the web, iOS and Android pickers keeps working. A forced probe now runs at most once per credential every 30 seconds (every workspace that falls back to the deployment's credential shares that budget; a refresh inside the window gets the cached list), and a refresh no longer clears every workspace's cached list. When a probe fails, callers get "Couldn't reach the model provider" instead of the probe's own message, which could name the `ANTHROPIC_BASE_URL` gateway; the message goes to the API log, and only a deployment admin gets it in the response (`errorDetail`, shown in the picker's notice). The controller MCP's model list never returned the error.
+
+- **The privileged Docker-in-Docker pod needs the deployment's consent and a working user namespace.** The spec that runs rootful dockerd (uid 0, `SYS_ADMIN`, `SYS_PTRACE`, `NET_ADMIN`, Unconfined seccomp and AppArmor) is used only when the operator sets `dockerInDocker.privileged` (`OPTIO_DIND_PRIVILEGED`); a workspace admin's `allowDockerInDocker` alone still gives the base spec (SYS_CHROOT in a user namespace). Every privileged pod is checked: the runtimes refuse those fields without `hostUsers: false`, the stored Pod or StatefulSet is read back and deleted if the API server dropped the field (a StatefulSet is created at zero replicas so no pod runs before that), and a `userns-guard` init container refuses to start the pod in the node's user namespace. `SYS_ADMIN` and `SYS_PTRACE` are accepted only in a pod with its own user namespace. See "Docker-in-Docker repo pods" in `docs/production-eks.md` (#900).
+
+### Added
+
+- **See the subagents Claude Code and Codex start.** A session's native child sessions are listed under it in the web session rail, and a child opens beside the session in a resizable pane; the iOS and Android apps show the same history and usage from the session's actions, including after the session ends. Each child's usage counts its model calls, input, output and cache tokens, with an estimated API cost where pricing is known. Local sessions get this from the `optio local` daemon, which reads the linked transcripts (restart `optio local up` after upgrading the CLI); pod runs carry the same events in their logs. Existing log retention applies (#941).
+- The Optio agent can resume one of your finished Local Claude Code or Codex sessions: the controller MCP's `control_session` tool takes `action: "resume"`, through the same path as the web's **Resume chat** (an open resume is reused rather than a second one started), and session listings say which sessions can be resumed (`canResume`). A running session is refused (send it a message instead); a read-only controller grant gets a 403 (#935).
+
+### Changed
+
+- **The CLI (and `optio local up`) needs Node.js 22.12 or newer; it used to run on Node 20.** It now uses commander 15, which requires Node 22.12. Node 20 reached end of life in April 2026, and 22.12 is the oldest still-supported Node the new commander runs on, so anyone on a supported Node 22 or 24 keeps working. `GET /api/cli/install.sh` (what remote workspaces run to install the CLI) refuses an older Node with a message naming 22.12, `engines.node` is `>=22.12`, and the CLI is built for Node 22. The Codespaces and E2B examples now install Node 24, the active LTS; a remote workspace image of your own needs Node 22.12+. Command-line options behave as before: commander 15's one behavior change, how `--no-*` options get their defaults, only touches commands that define both `--foo` and `--no-foo`, and the CLI has none.
+- **Helm: the bundled PostgreSQL is 18, and an existing 16 database is upgraded automatically.** PostgreSQL 18 does its TLS key exchange with the hybrid post-quantum group `X25519MLKEM768` first (`postgresql.tls.groups`, `ssl_groups=X25519MLKEM768:X25519:secp384r1`), so the API's connection to the in-cluster database is hybrid; 16 could only use one classical curve. On `helm upgrade`, a pod that finds a PostgreSQL 16 database upgrades it before the server starts: it dumps it with the pinned 16 image (server on its Unix socket only), restores the dump into a new 18 database, and starts 18 only once the restore succeeded. Roles and their passwords carry over. The 16 database stays in place until the restored 18 one replaces it in one atomic exchange, so a pod killed at any step, or a rollback to the previous chart, finds a database, never an empty data directory; the next start redoes or finishes the step (a dump the 16 database has moved on from since is made again). It needs about twice the database's size free on the volume (it refuses, with the numbers, otherwise), and a file system that can exchange two directories atomically (not NFS). Optio is unavailable while it runs (the API now waits up to 9 minutes for the database at boot instead of exiting); don't roll the chart back or force-delete the pod while it runs (the server and the upgrade containers hold one lock on the volume for as long as they run, so the next pod waits for a force-deleted one to stop; the previous chart's server does not take it, so a force-deleted pod of the previous chart can still write after the dump, and those writes are only in `pgdata-16`). A dump or restore whose temporary server does not come up now says so, instead of blaming a full volume. Settings made with `ALTER SYSTEM` and hand edits to `postgresql.conf` / `pg_hba.conf` are not carried over. Nothing is deleted: the 16 database stays on the volume as `pgdata-16`, and the dump as `pg-upgrade/dump-16.sql`, until you remove them (they hold the secrets sealed under the key of the time and the roles' password hashes: remove them when you rotate the encryption key); `docs/postgres-18.md` has the disk cost, how to free it and how to go back. Take a backup first (`scripts/backup/backup-db.sh --reason pre-upgrade`). To stay on 16, set `postgresql.majorVersion: "16"`; do the same if `postgresql.image` is a custom image of another major version (the upgrade dumps only a 16 database with a 16 image, and refuses otherwise). The PostgreSQL images must have `postgres` on their `PATH` (the official ones do): the chart's checks ask it for its version. `helm upgrade --reuse-values` keeps the previous chart's values and so stays on 16; use `--reset-then-reuse-values` to take the new default. Air-gapped installs: the offline kit and the Zarf package carry both images; a private mirror needs `postgresql.image18` (18.7) as well as `postgresql.image` (16).
+- Terminals in the web UI and the `optio local` daemon's screen model move to xterm.js 6 (`@xterm/xterm` and `@xterm/headless` 6.0.0 with the matching fit, WebGL, web-links, Unicode 11 and serialize addons). Keys, links, copy and paste, the WebGL renderer with its fallback, and finger scrolling (of the history, and over programs that track the mouse) work as before. What you can notice: the terminal's scrollbar is xterm.js's own, drawn over the right edge while the pointer is over a terminal that has history; it reserves 14px instead of 15, so at some widths a screen fits one more column (a 390px-wide phone goes from 47 to 48) and the session is resized by that column when the screen takes it. The wheel and trackpad scroll as far as before, in the history and over full-screen programs (Optio keeps xterm.js 5's distances; xterm.js 6 on its own scrolls the history less than half as far per mouse-wheel notch and passes on about a third of a trackpad's small movements). A selection is cleared when the terminal's height changes. Once the daemon is updated, programs that ask whether the terminal supports synchronized output (DEC mode 2026) are told yes, and the web terminal draws such updates in one step.
+
+- The Optio operations-assistant image (`Dockerfile.optio`) is built on Node 26.14.0 (OpenSSL 3.5.9) and the current Ubuntu 24.04 (#931).
+
+### Fixed
+
+- Docker-in-Docker repo pods start dockerd on clusters that restrict nested user namespaces: rootful dockerd in the pod's user namespace with vfs storage, a RootlessKit API stub for moby v29, and a CA bundle from the new Helm value `dockerInDocker.caCert` for TLS-inspecting networks. Agents there run as root inside the user namespace with `IS_SANDBOX=1` (so Claude Code accepts skipping its permission checks) and `HOME=/home/agent`. Needs `dockerInDocker.privileged` (above); such a pod fails when dockerd does not start. Without the gate the entrypoint does what it did before (fuse-overlayfs, and the pod goes on without Docker when dockerd does not start). Thanks ulbi (#900).
+
+- A check run that concludes `neutral` counts as passing, as it does on GitHub, where a `neutral` required check does not block a merge. Code scanners report `neutral` for findings that should not block (the Wiz scanner does for every pull request with an open finding), and Optio counted it as failing: the PR's checks showed "failing", the task ended in `needs_attention` (`ci_failing_needs_attention`) with every check green, and a review set to start `on_ci_pass` never started. With this change such a PR counts as passing everywhere Optio reads the checks: a review set to `on_ci_pass` starts, and on a repo with auto-merge on (outside cautious mode) Optio merges the PR, where it used to stop in `needs_attention`. On a branch without required checks Optio's rule was the only gate. `failure`, `cancelled`, `timed_out`, `action_required`, `startup_failure` and `stale` still count as failing. A task already in `needs_attention` for this reason does not move on by itself after the upgrade; resume it, or merge or close its PR. The PR review page reads the checks through the same rule now instead of a copy of it.
+- A repo task whose agent is still working on an open PR (a conflict or CI resume, for example) is no longer flagged for the problems it is fixing, and its repo pod is no longer reaped under it. Review, auto-merge, auto-resume and the needs_attention flag now wait until the agent exits or has been silent for `OPTIO_STALL_THRESHOLD_MS`; a merged or closed PR still settles the task at once. Runs on a local machine are unchanged (#833).
+- iOS and Android: a chat message that fails to send stays in the composer. The shared composer cleared its text before the send and never learned how it went, so a network error, a 4xx/5xx or a closed socket lost what was typed in the Local, pod session, task (messages and comments), persistent agent and PR review chats. The text now stays in the field until the send succeeds (the POST resolved, or the frame was written to the socket) and the screen shows the error as before; anything typed while the send was in flight stays after a success, and edits to the sent words are never removed. On iOS a frame sent on a disconnected socket now fails instead of being taken as sent. On Android the persistent agent and PR review chats keep the draft in the screen's ViewModel, so rotating the phone mid-send no longer brings back a message that was delivered. The Optio Agent chat already kept its draft until the server confirmed it.
+- Every place that reads a CI check's result now reads it the same way (`classifyCheckConclusion` in `@optio/shared`): `success`, `neutral` and `skipped` pass; `failure`, `cancelled`, `timed_out`, `action_required`, `startup_failure` and `stale` fail. The PR watcher and the reconciler already did. The status a work link's PR badge shows used to count only `failure` and `cancelled` as failing (a `timed_out`, `action_required`, `startup_failure` or `stale` check showed as passing); it now shows them as failing. The badge also now fails a completed check whose conclusion is missing or unknown (it showed as passing), and reads an in-progress check that already reports a failure conclusion as pending (it showed as failing). The pull-request panel's list of failing checks now names a `stale` check run, or one with an unknown conclusion, too; while GitHub's rollup is still pending, the panel shows a PR with such a check as failing (it showed as pending). GitHub workflow triggers (`workflow_failed`) still fire only on `failure`, `timed_out` and `startup_failure`.
+
+- The live model list in the agent pickers uses the deployment's credential. It looked up the deployment's agent credential and `ANTHROPIC_BASE_URL` filtered by the caller's workspace, which a deployment-wide secret never has, so every signed-in user silently got the built-in model list instead of the provider's (#908).
+- iOS: the Optio Agent composer clears after a send, and pod session chat no longer shows each message twice (the app sent request ids in upper case and the server echoes them in lower case). Local sessions can be resumed (**Resume chat**) and renamed, and pod sessions renamed, from the app as on the web; a live update of a Local session no longer drops some of its fields (#936).
+- The CLI bundle built into the API image (`scripts/build-cli-tarball.sh`, and so `docker build -f Dockerfile.api`) builds again after the move to xterm.js 6: the serialize and Unicode 11 addons are imported by name (#947).
+
+## [0.26.12] - 2026-12-06
+
+### Security
+
+- The CLI and `optio local up` send a login saved by `optio login` only to the server it was issued for (same scheme, host, port and path). A command pointed at another server with `--server` or `OPTIO_SERVER` used to carry the current server's token there; it now uses that server's own saved login, or an explicit `--api-key` / `OPTIO_TOKEN`. Saved logins keep working without signing in again, but another name for the same server (`localhost` for `127.0.0.1`, a port-forward on another port) now needs its own `optio login` (#924).
+- The Helm chart's Ingress keeps `/api/internal/*` off the public edge with a path rule to the web, which answers 404, and the web's API proxy no longer forwards those paths. It used an ingress-nginx `server-snippet`, which stock ingress-nginx refuses by default, so the whole Ingress was rejected, and which other controllers ignore. In-cluster callers reach the API service directly and are unaffected. A controller that matches the raw, still-encoded path (possibly an AWS ALB) can still pass an encoded spelling to the API, whose internal endpoints check their own credentials (#926).
+- Errors about a `REDIS_URL` that cannot be read name the entry by its position in the list, never by its text, so no part of its password reaches the boot error, the logs or `redis:smoke`. A URL whose credentials cannot be read unambiguously is now refused at boot with that message instead of being half-read and logged: an entry with no host (`redis://`, which used to mean localhost) or an unencoded `@` outside the credentials (for example in a query value). Percent-encode the character (`%40`, `%2C` for a comma) or write the host (#925).
+- A restore, drill or `backup-db.sh --download` stops when a dump's `.sha256` exists but can't be read (access denied, network or server error, a failed exec, an empty file) instead of going on "not compared"; only a dump with no `.sha256` at all is still restored unverified. A backup credential that can list the bucket but not read the `.sha256` now gets a 403 refusal where it used to restore unchecked (#927).
+- Agent image builds verify every download. The AWS CLI and bun stay on their latest releases, checked against the vendors' signing keys pinned by fingerprint, and must report the version that was looked up and be no older than a floor that only moves up; glab, OpenCode, uv and rustup-init are pinned with SHA-256s for amd64 and arm64, because their vendors publish nothing verifiable; the GitHub CLI and Dart apt keys must match the vendors' published fingerprints. Rebuild custom agent images to pick this up (#920).
+- The API warns at startup when `OPTIO_ENCRYPTION_KEY` is not a 64-character hex key (a passphrase, or hex of the wrong length), which Optio stretches with SHA-256 instead of using directly. Nothing changes for existing data (#918).
+
+### Added
+
+- Post-quantum TLS for the bundled stores. The bundled Redis negotiates the hybrid post-quantum group X25519MLKEM768 (Redis 7.4.12 on Alpine 3.22, OpenSSL 3.5), with classical fallbacks (#919); the bundled PostgreSQL 16 does its key exchange on P-384 instead of P-256 (`postgresql.tls.ecdhCurve`, default `secp384r1`; PostgreSQL 16 offers no post-quantum group) (#915). An upgrade with `--reuse-values` keeps the old values: add `--set postgresql.tls.ecdhCurve=secp384r1 --set redis.image.tag=<the chart's tag>` (see `helm/optio/values.yaml`), or upgrade with `--reset-then-reuse-values`.
+- `pnpm --filter @optio/api pq:smoke` reports the TLS protocol and key-exchange group each of the API's connections negotiates (Postgres, Redis, Kubernetes, the agent providers, GitHub), and a test guards the defaults. It shows what a connection from the machine you run it on negotiates, not necessarily what the API pod does (#914).
+- The API counts the key-exchange group of its own Redis, Kubernetes and HTTPS connections in the Prometheus metric `optio_tls_handshakes_total{leg,protocol,group}` and logs each new combination once. No host, address or URL is recorded; Postgres and LDAP StartTLS connections are not counted (`pq:smoke` covers them) (#922).
+- The bundled PostgreSQL can use your own certificate (for example from cert-manager): `postgresql.tls.autoGenerateCert: false` with `postgresql.tls.existingSecret`, mounted by the server, the API and the backup job, as `redis.tls` already could; with `autoGenerateCert: false` the secret is required. Newly generated Postgres and Redis CAs and server keys are RSA 4096 instead of RSA 2048 (Helm can make only RSA or ECDSA P-256 keys); existing installs keep their certificates until rotated. Generating them makes a first install, a rotation or a `helm template` / Argo CD render take several seconds longer. `docs/cryptography.md` gives the key type, lifetime, bring-your-own and rotation steps (#923).
+- `docs/cryptography.md` and `docs/pq-readiness.md` give a corrected post-quantum inventory of every TLS leg, the agent pods' tools, the edge (ALB, ingress-nginx) and CNSA 2.0 (#916).
+
+### Fixed
+
+- `scripts/backup/backup-db.sh` and `restore-db.sh` work under macOS's built-in bash 3.2, where they exited 0 having done nothing. A shell error now ends them with status 1 and says where, and Ctrl-C, TERM, HUP or a closed pipe end `backup-db.sh` with 130, 143, 129 or 141 (#921).
+- iOS: a long conversation could come to rest on a blank screen after a fast scroll, and only drew again when touched. The transcript now lays out the latest 120 blocks eagerly (earlier ones a tap away), stays at the end through new output, the keyboard, a rotation and a return from the background, and leaves a reader who scrolled up where they were.
+- iOS: a request that was only cancelled (its screen went away, a newer refresh replaced it) showed as a red error reading "cancelled". Cancellations are no longer errors anywhere in the app. Error messages are reworded throughout to say what happened and what to do ("You're offline. Check Wi‑Fi or cellular, then try again.", "That session no longer exists", "The server is unavailable. It may be restarting.") instead of raw system text, a screen that could not load shows the failure centred with **Try again**, and the Overview no longer greets you with "Welcome to Optio" when the server can't be reached.
+- iOS: the launch "Connecting…" screen was a small grey patch on a black window in dark mode. It is now a full screen with the Optio mark and the server's name, on the same background as the launch screen. Buttons on empty and welcome screens were unreadable in dark mode (white on white); tables in chat no longer alternate with pure black rows.
+
+### Changed
+
+- **iOS: the conversation gets the screen, and wide screens get a workspace.** A session no longer opens under a header block: its identity (runtime, state, title, status and place) is the navigation bar's title, tapping it opens the details (path, usage, linked PRs and tickets, the command), Chat / Terminal is one bar button, and on a phone the tab bar is hidden while a session is open. The composer has a **Hide keyboard** button while you type, dragging the conversation down puts the keyboard away, and drafts are kept per conversation. Replies render headings, lists, quotes, tables and code blocks (sideways-scrolling, with a copy button). On an open iPhone Duo or an iPad, Work is the list beside what is open, and a row's split button (**Open beside**) puts two sessions side by side: equal halves on a Duo, so the seam is the fold, and the list beside both on an iPad in landscape. Folding, unfolding and rotating keep what was open, where you were reading and what you were typing. Toolbar buttons across the app carry titles, every orientation is supported on iPhone, and the Overview's tiles take one row when there is room, so an app built with Xcode 27.1 or later gets the Duo's edge-to-edge layout and side bars with no further change; on iPad the tab bar is now at the bottom. See "Wide screens" in `apps/ios/README.md`. The list beside the panes uses slim two-line rows so a dozen sessions fit where four cards did, and the session title and those rows wrap or shorten instead of ending in an ellipsis. The same goes for labels across the app: names, places, hosts, webhook URLs and the lines under a row's title take a second line rather than being cut off. On a phone too, the Work list and the Overview's sessions use the slim rows, and the Overview's five counts sit in one bar instead of three rows of tiles. The usage limits panel is one card with a line per window (label, bar, percent, reset clock). A new **Usage limits** widget (small, medium and Lock Screen) shows the same numbers. On an iPhone Duo, whose Dynamic Island stands upright, the island drops icons and nouns rather than letting its counts overflow (past 99 they read "99+"). The Android app is unchanged (#911).
+- The documentation site's task guides describe the Work form (When, Where, Who, What, Then), and its API reference lists only routes that exist (#928, #929).
+
+## [0.26.11] - 2026-12-05
+
+### Security
+
+- `minimatch` 11.0.10 (pinned in the agent images' Pi and OpenClaw CLIs and for the workspace), for an advisory about its shared matcher cache in 11.0.6 to 11.0.9: an options object with a `__proto__` key could get around the cache's key weighting (GHSA-3924-r96c-gp9w, low). Rebuild custom agent images to pick it up.
+- `tar` 7.5.24 (pinned under the experimental OpenClaw CLI in the agent images, which asks for 7.5.22), for an advisory about a non-finite PAX size getting past validation, losing entries on extraction and throwing on re-pack (GHSA-ph3c-p786-j4rp). Rebuild custom agent images to pick it up.
+- Known and accepted, not fixed: that `tar` 7.5.24 still has 20 open node-tar advisories (symlink escapes on extraction, PAX header parsing, memory exhaustion; GHSA-25mm-r35j-6hgm, GHSA-mhqm-9wj8-w7r4, GHSA-jmj2-9c5q-vw73, GHSA-hqgx-p3r3-2cfg, GHSA-gvrf-jx37-rjv5, GHSA-6wwr-g865-f46r, GHSA-4pf9-5fpx-xmr6, GHSA-3wwj-8j6r-q339, GHSA-98v3-7xjr-fg83, GHSA-wpwg-r92p-fjjh, GHSA-rgjp-p5j7-w36x, GHSA-qv2w-fc3h-pm27, GHSA-p96f-8xj2-g85p, GHSA-mpg7-vg3p-wc3m, GHSA-ffhw-4r4q-5cwv, GHSA-7c32-79xj-j3jp, GHSA-72fp-85cc-g945, GHSA-xm6h-2993-3ch9, GHSA-9hmx-4f52-v64x, GHSA-9239-v992-p74f). 7.5.24 is the last 7.x release and fixes none of these; the first release that fixes all of them is `tar` 8.0.2, and `tar` 8 breaks `openclaw backup` under OpenClaw 2026.9.2. The dependency audit now accepts exactly these advisories for that one image (`scripts/audit-openclaw-image.mjs`) and fails on anything else; the exception goes when an OpenClaw release works on `tar` 8.0.2 or later. They matter when OpenClaw unpacks an archive from an untrusted source (a backup to restore, a plugin or bundle to install). Optio's API, web, CLI and the other agent CLIs do not install this copy.
+
+### Fixed
+
+- CLI: `optio login --server <url>` and `optio logout --server <url>` now use the server you name. Before, login refused with "No server specified" or signed in to the `OPTIO_SERVER` one, and logout signed out of the current server instead (#905).
+- The Helm chart installs with `networkPolicy.enabled: true`, and repos with a restricted network policy get their pod policy: the agent NetworkPolicies no longer list the IPv4-mapped range `::ffff:0:0/96`, which Kubernetes refuses (#903).
+- Backups to an S3-compatible store that is not AWS (Google Cloud Storage's XML API with HMAC keys, for one) no longer fail with `SignatureDoesNotMatch`: with `backup.s3.endpoint` set to an endpoint that is not AWS's own, the job's AWS CLI sends checksums only where the S3 API requires one. AWS endpoints keep the CLI's defaults (#904).
+- `pnpm check:infra` and the push gate pass with shellcheck 0.12.0, and the Android dev-lab scripts (`emu.sh`, `test-api.sh`, `test-daemon.sh`) and `scripts/offline/make-kit.sh` no longer pipe into `grep -q` under pipefail, which could misreport a match as a failure (SC2337).
+
+## [0.26.10] - 2026-12-02
+
+### Security
+
+- The agent images' Pi and OpenClaw CLIs install `ws` 8.23.0 (they locked 8.22.0 and 8.21.3), the fix for the remote memory-exhaustion denial of service 0.26.9 took for the API (GHSA-37g9-w4hg-h9qr, CVE-2026-140009). Rebuild custom agent images to pick it up.
+- `@fastify/swagger-ui` 6.1.5, which fixes a way around the hooks that put `/docs` files behind a login (GHSA-j7qm-jhpc-mj26, CVE-2026-133273). Optio's `/docs` sets neither of the options involved (`uiHooks`, `baseDir`), so it was not affected.
+- `glob` 14.0.6 (pinned; it reaches the API through `@fastify/static`), for two advisories about its `ignore` option: ignore patterns were parsed without the brace-expansion limit that patterns have (GHSA-qxr8-q827-836c, CVE-2026-137196), and an absolute ignore pattern was skipped when the root path contained braces (GHSA-c6wh-w8c3-cv3g). Optio never passes `ignore` patterns and does not take the code path that calls glob, so it was not affected.
+- `cross-spawn` 7.1.2 (pinned for the API, where it comes with the MCP SDK, and in the agent images' Pi and OpenClaw CLIs), for three advisories about how it escapes commands and arguments for `cmd.exe` on Windows: command injection when spawning batch files (GHSA-ghv9-86vm-4v8m, CVE-2026-137199) or a command that is not a plain program name (GHSA-w3gc-668g-rf8f), and argument injection through backslashes before a double quote (GHSA-m6qr-m48x-3xhh). Only Windows is affected; the API, its pods and the published images run on Linux.
+- `minimatch` 11.0.9 (pinned in the agent images' Pi and OpenClaw CLIs and for the workspace's development tooling), for three advisories: compiling a long wildcard pattern took quadratic time in 11.0.0 to 11.0.6 (GHSA-cf2h-pxjq-68xw), `minimatch.escape()` output could match more or less than the literal text (GHSA-c859-jr93-m5j4), and the global pattern cache kept large expansions in memory (GHSA-hqmv-qgp3-jx75). The API, web and CLI were not affected: their only copy, under `glob`, was already 11.0.9, and the other copy served the OpenAPI linter and typescript-eslint. Rebuild custom agent images to pick it up.
+
+### Added
+
+- `OPTIO_PRESERVED_WORKTREE_RETENTION_MS` lets an operator stop a cancelled or failed task's preserved worktree from keeping its repo pod (and the pod's volumes) up forever: once the task has not been updated for that long, the worktree sweep removes the worktree and the idle reaper may scale the pod down. Unset or 0 (the default) keeps today's behaviour; needs_attention, pr_opened and tasks that require recovery always keep theirs. The value is read strictly because it deletes work: a whole number of milliseconds from 60000 (a minute) to 315360000000 (ten years), and anything else (`24h`, `3600`, a larger number) leaves retention off with a warning in the API log. Releasing a worktree gives up whatever in it was never pushed, uncommitted changes and unpushed commits alike: a later retry, resume or restart starts from the repo branch, or from the task's pushed PR branch (#808).
+
+### Fixed
+
+- Sign-in behind an ingress that sends `/api` straight to the API (the Helm chart's ingress and HTTPRoute do): "Sign in with SSO" and every other provider button, the LDAP form, and the setup wizard's first sign-in stopped at `{"error":"Start sign-in from the web app"}`, because the request never passed the web server that creates the browser's verifier cookie. Sign-in now starts at the web's own `/auth/login/:provider`, which no `/api` route captures (#770).
+- A task whose PR fails CI is resumed, or flagged for attention, when the PR watcher is the first to see the failure, once per failure and within the auto-resume cap; a review set to start when CI passes starts again for the same reason. Not covered: a reviewer's change request that the watcher sees first still does not resume the task (#812, #843).
+- A repo pod whose StatefulSet was deleted outside Optio is created again under the same pod record on the repo's next run, reattaching its retained volume claims, instead of leaving every run waiting or refused with "Pod needs recovery". Only a 404 from the cluster counts as gone; a slow, restarting or failing pod, or a cluster that cannot be asked, is left as before (#835, #845).
+- Ticket sync and ticket triggers file tasks in the ticket provider's own workspace instead of routing them through the default one: a provider now belongs to a workspace or is marked deployment-wide. Existing providers stay deployment-wide until an admin assigns a workspace, and Settings marks them as needing one. Adds a migration (#867, #870).
+- Connections: the row menu is no longer clipped by the list panel, a click outside no longer discards a half-filled connection form, and testing a connection whose provider has no health check says it can't be tested instead of reporting a failure (#872).
+- An error on the Prometheus `/metrics` listener after start-up (for example `EMFILE` on accept) is logged, at most once a minute per error code, instead of stopping the API (#891).
+- A browser whose session has ended on the server is sent to sign-in on its next page load, instead of being shown an empty app that says "Invalid or expired session" (#896).
+
+### Changed
+
+- SAML sign-in reads identity-provider metadata with `@xmldom/xmldom` 0.9.12, which accepts only well-formed XML. Metadata that used to be read around its damage is now refused with "The metadata isn't valid XML": text or a CDATA section outside the root element, an end tag that doesn't match its start tag, a bare `&`, a `<` inside an attribute value, an undeclared namespace prefix. A file that starts with a byte-order mark or white space is still read. Stored metadata is read again at each sign-in, so metadata that is not well-formed XML stops SAML sign-in until it is corrected (Settings → Access → Sign-in, or `SAML_METADATA_XML`).
+- cron-parser 5.10.6 refuses malformed schedule expressions that 5.10.4 read: a wildcard glued to a value (`0*`, `*/5-`) and `L` glued to a day-of-month number (`15L`). Saving one is refused with "Invalid schedule cron expression or timezone"; a schedule already saved with one stops firing until it is corrected (the API logs "Failed to advance schedule trigger" for it and carries on with the others). Daily schedules at midnight in time zones whose daylight-saving change skips midnight (America/Havana, Asia/Beirut) now fire on the changeover day instead of skipping it.
+- OpenTelemetry moves to its SDK 3 line (`@opentelemetry/api` 1.10.0, SDK 3.1.1, `sdk-node` and the OTLP / Prometheus exporters 0.301.2, auto-instrumentations 0.83.1). With `OPTIO_OTEL_ENABLED=true`, the resource on every trace, metric and log gains `os.type`, `os.version` and `service.instance.id` (a new id for each API process; they also appear as labels on `target_info` when the Prometheus endpoint runs next to OTLP). Set `OTEL_NODE_RESOURCE_DETECTORS=env,process,host` to keep the previous set. `OTEL_PROPAGATORS=jaeger` is no longer recognised, and it does not fall back: with `jaeger` as the only value no trace context is propagated at all (no `traceparent` in or out), and in a list it is skipped. Set `OTEL_PROPAGATORS=tracecontext,baggage`, or unset the variable, which means the same. Optio's metric and span names, its `OPTIO_OTEL_*` settings, the `OTEL_EXPORTER_OTLP_*` and `OTEL_BSP_*` variables and the Prometheus endpoint (`OPTIO_METRICS_PORT`, every interface) work as before; nothing changes with telemetry off.
+- Dependency updates: undici 8.13.1, jose 6.2.18, the AWS SDK clients 3.1176.0, `@fastify/cors` 11.4.3, `@fastify/swagger` 9.9.5, Recharts 3.11.1 and tailwind-merge 3.7.1.
+- The Android app builds with Gradle 9.9.2 (which carries Gradle's four November security advisories), Android Gradle plugin 9.5.3, Compose BOM 2026.11.01 and Robolectric 4.18.1 (#885).
+
+## [0.26.9] - 2026-11-30
+
+### Security
+
+- `ws` 8.23.0 (pinned for the API's WebSockets through `@fastify/websocket`, the Kubernetes client and the CLI's Optio Local daemon), fixing a remote memory-exhaustion denial of service: a peer could flood a socket with pings while not reading, so the automatic pong replies piled up in memory until the process was killed (GHSA-37g9-w4hg-h9qr, CVE-2026-140009). A connection with more than 60 unsent automatic pongs is now closed.
+
+### Fixed
+
+- Codex runs in pods show their messages, tool calls, errors and summary again: the parser reads the `thread.started` / `item.completed` / `turn.failed` events that current `codex exec --json` prints, and takes the run's session id from them (#871, #873).
+- A task waiting in "needs you" completes when its PR is merged by hand and fails when the PR is closed, instead of waiting forever (#881).
+
+### Changed
+
+- The combined `optio` image moves to newer builds of its Node 26.13.1 and Ubuntu 24.04 bases (#876).
+
+## [0.26.8] - 2026-11-29
+
+### Added
+
+- OpenCode can sign in with an OpenCode Zen / Go key (`OPENCODE_API_KEY`) for the native `opencode/*` and `opencode-go/*` models: the setup wizard has an option for it, "Signed in with" lists it, and it reaches Repo Tasks, PR reviews, Jobs, sessions and persistent agents. Thanks to kaioenzo (#797).
+
+### Changed
+
+- The default Codex model is now GPT-6.2-Sol (`gpt-6.2-sol`), the default of the Codex the agent images ship, and the picker's "(latest)" label moves to it. It applies where no model was chosen (new work in the form, a Codex review agent with no model saved); work with a saved model keeps it.
+- OpenCode Repo Tasks and PR reviews need any one provider key (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GROQ_API_KEY` or `OPENCODE_API_KEY`) instead of both the Anthropic and the OpenAI key, and the run gets every one that is stored. With a custom OpenCode base URL the run is still given none of them, only the placeholder key. `OPENCODE_API_KEY` is an agent sign-in like the Anthropic and OpenAI keys: it is given to OpenCode runs only, is never in a repo pod's shared environment, and cannot be picked as a pod secret or set by a connection. A task with no key and no base URL fails at once with a message naming the keys (#797).
+
+### Fixed
+
+- GPT-5.6-Sol runs are costed at OpenAI's regular price ($5 input, $0.50 cached input, $30 output per million tokens) now that its promotional price ($4 / $0.40 / $20) ends with November 30, 2026. The price table has no effective dates, so GPT-5.6-Sol usage recorded after upgrading and before the promotion ends is over-counted by that difference (25% on input, 50% on output).
+- Ticket sync gives a task the workspace and default agent of its repo when the repo is registered in a single workspace other than the default, so the task is no longer hidden from that workspace (#851).
+
+## [0.26.7] - 2026-11-29
+
+### Fixed
+
+- Codex runs in pods that sign in with an OpenAI API key no longer fail with "401 Missing bearer or basic authentication": the stored `OPENAI_API_KEY` is now also handed to `codex exec` as `CODEX_API_KEY`, the variable current Codex reads (#862).
+- The Codex model picker offers the GPT-6 models on installs with no paired machine, and an OpenAI API key's model list keeps GPT-6 and later generations. Every model the picker offers is priced, so its runs count in usage and budgets. The default Codex model is unchanged (#863).
+- A repo pod that starts after Optio stopped waiting for it (for example once a namespace quota is raised) is put back in service by the next health check, instead of failing every task with "Pod needs recovery" until an admin restarts it. While the pod does not exist yet, a dispatch now waits for it (up to 120s) rather than failing at once (#856).
+- With a fine-grained GitHub token, open PRs are reconciled again: when check-runs refuse the token, CI status is read from the commit's GitHub Actions runs. The token needs "Actions: Read", and checks from other CI apps are not visible to such a token (#850).
+- Settings → Optio agent now offers Pi as the assistant harness; the API already accepted it (#860).
+
+## [0.26.6] - 2026-11-28
+
+### Fixed
+
+- A pod that needs longer than 120s to reach Running (a node coming up, a large agent image to pull) no longer fails its run or persistent-agent turn: the container runtime now waits as long as `OPTIO_POD_READY_TIMEOUT_MS` says (default 300s), like the API's workload service already did, instead of a fixed 120s (#858).
+- On the Docker runtime, pods that are not repo pods (Job pods, persistent-agent pods, Ask Optio sessions) no longer exit at startup: the pod's command now replaces the image entrypoint, as it does on Kubernetes, instead of being passed to `repo-init.sh` as arguments. A custom agent image with its own `ENTRYPOINT` has it replaced the same way (#848).
+- Linear tickets: posting a comment, reading comments, reading state and closing an issue work again; the lookup by identifier no longer uses Linear's deprecated `issueSearch` endpoint (#847).
+- A Claude token made with `claude setup-token` (no usage scope) no longer raises the "OAuth token has expired" banner; usage just reads as unavailable (#849).
+- The model picker asks the gateway for Claude models when an `ANTHROPIC_BASE_URL` secret is set next to `ANTHROPIC_API_KEY` (through the outbound guard; a private gateway host must be allowed in `OPTIO_OUTBOUND_ALLOWED_HOSTS`) (#807).
+
+### Changed
+
+- The combined `optio` image moves to a newer Ubuntu 24.04 base build (#853).
+- Android app dependency updates: the Android Gradle plugin 9.5.2, kotlinx-serialization 1.13.0, Robolectric 4.18 and Roborazzi 1.79.0 (#855).
+
+## [0.26.5] - 2026-11-21
+
+### Fixed
+
+- A repo pod whose container restarted no longer lets a run, session terminal or session chat start on the previous boot's readiness marker while its init (packages, dockerd, the proxy CA) is still running: both init scripts now remove the marker as their first step. This ships in the agent images, so it takes effect once they are rebuilt or pulled and running repo pods are recycled (#846).
+- Optio Agent's tab strip no longer shows a single tab for one frame when it opens or when you switch sessions (#844).
+
+## [0.26.4] - 2026-11-21
+
+### Fixed
+
+- Starting a run no longer fails with "argument list too long" when its skills, MCP config or other setup files are large: the run's start script now reaches the pod over the exec's stdin instead of as one command-line argument, and the setup files are no longer passed through the pod environment. A single prompt over 128 KiB still fails (#800).
+- Runs dispatched together no longer land on the same pod past `maxAgentsPerPod` while the repo (or Job) can still scale out: the pod slot is taken atomically when the pod is picked, and a run waits for a pod that is coming up before sharing a full one (#809).
+- A task whose PR merged no longer keeps its repo pod (and the pod's volume) running forever: a completed task's preserved worktree is removed and stops blocking idle scale-down. Pods already stuck this way are released by the first cleanup pass after upgrading. Worktrees of cancelled, failed and needs-attention tasks are kept as before (#808).
+- The repository checks out on Windows again: a source file named `nul.ts` (a reserved device name there) stopped `git clone` and `git pull` with "invalid path". It is now `nul-bytes.ts`, and a test keeps such names out of the tree.
+
+### Changed
+
+- Android app dependency updates: the Firebase BoM 35.2.0 (Firebase Messaging 26) and the google-services plugin 4.6.0.
+
+## [0.26.3] - 2026-11-21
+
+### Security
+
+- Next.js 15.5.29 in the web app and the site, fixing three advisories that affect `next` up to 15.5.28: an SVG rejection bypass in image optimization (GHSA-7qx7-33qx-rqx2), HttpOnly cookie exposure through an internal response header on Edge runtime routes (GHSA-f3mh-rxg3-f5g2), and cross-client response injection and disclosure in self-hosted apps that forward fetched responses (GHSA-pc58-hwjq-p385).
+- Not an Optio change: the November 2026 nginx advisories ("NGINX2Root", CVE-2026-123007 and others) don't affect Optio's images, which ship no nginx. Deployments behind ingress-nginx or another nginx proxy should upgrade it to nginx 1.30.7 / 1.31.9 or later, or turn off HTTP/2 on it until they can.
+
+## [0.26.2] - 2026-11-19
+
+### Changed
+
+- Work list: queued work shows a yellow status dot instead of the faded purple that read as grey, so it stands apart from running work.
+
+## [0.26.1] - 2026-11-18
+
+### Changed
+
+- Dependency updates: Vitest 5 (with `@vitest/coverage-v8`), Commander 14 in the CLI, `axios` 1.21.1 and knip 6.45.1.
+- The CLI rejects arguments a command doesn't take: `optio version extra` is now an error ("too many arguments") instead of the extra being ignored.
+- Infrastructure dependency updates: the Android Gradle wrapper (9.9.1) and `azure/setup-helm` (v5.1.0) in the release workflow. Dependabot no longer proposes moving the images off Ubuntu 24.04 LTS.
+
+### Security
+
+- Node.js 26.13.1 (the November 2026 security release: HTTP/2, TLS and HTTP parser fixes, several rated high) everywhere Node is pinned: `.node-version`, the API, web and agent images, and the offline kit. Rebuild or pull the new images and replace running pods to pick it up.
+- The dependency audit's temporary exception for picomatch's GHSA-fc5q-39xc-vjpf is removed: GitHub withdrew the advisory on 2026-11-18, so the audit no longer reports it.
+
+## [0.26.0] - 2026-11-18
+
+### Added
+
+- Add repository: with several GitLab servers set up (the saved GitLab host, `GITLAB_HOSTS`, the hosts of GitLab repos already added), the GitLab picker shows a button per server and lists the projects of the one you click. `GET /api/repos/browse` returns `hosts` and takes `host`.
+- **Jenkins trigger.** A Jenkins build can start any work — a Repo Task, a Job, a Local automation or a persistent agent's turn. Each `jenkins` trigger has its own URL (`/api/hooks/jenkins/<id>`) and shared secret, takes the Notification plugin's JSON or a Jenkinsfile `post` step, filters on result (`started` / `succeeded` / `failed` / `unstable` / `aborted` / `not_built`), job (with `*` globs) and branch, and hands the build's job, number, URL, branch, commit, parameters and log tail to the prompt. One build result starts one run, however many phases Jenkins reports. See `docs/jenkins.md`. The iOS and Android forms don't offer it yet.
+
+### Changed
+
+- Dependency updates: Fastify and its plugins, `fastify-plugin` 6, `dotenv` 18, the AWS SDK, `jose`, `undici`, `ws`, `axios`, Tailwind CSS, Playwright, ESLint; the Android toolchain (AGP 9.5.1, Kotlin 2.4.21, Gradle 9.9.0); and the GitHub Actions the workflows use.
+
+### Fixed
+
+- A new user's first sign-in creates one `Default` workspace. Parallel first requests each used to create one (or fail with a 500 on the slug); the check and the create now run in one transaction under a per-user lock (#801). Duplicates that already exist are left as they are.
+- A marketplace skill that fails to sync says why: the stage that failed, git's own message, and a hint for sign-in, missing-repository and timeout failures, as a visible summary with expandable details instead of a tooltip. Credentials in the source URL are redacted from the stored error and the log, and the list refreshes while a sync runs (#805).
+- Repeat jobs keep only their latest finished ticks (10 completed, 50 failed). Eight schedulers kept every tick, which filled Redis until it ran out of memory on small installs; an existing backlog is trimmed as the schedulers tick (#814).
+- A repo pod running a PR review is no longer removed by idle cleanup in the middle of the review: running and provisioning reviews count toward the pod's active work (#824).
+- The run-home sweep skips directories whose names aren't run ids. One such name used to abort the sweep for that pod and every pod after it (#825).
+- An agent session between turns, or before its first message, reads as ready instead of "Lost", and a repo session's turn uses the repo's coding turn limit (default 250) instead of the assistant's 20 steps (#826).
+
+### Security
+
+- The dependency audit accepts picomatch's GHSA-fc5q-39xc-vjpf (a ReDoS on crafted glob patterns) while no patched release exists and picomatch stays in development tooling only; the gate fails again once a fix ships or picomatch reaches a production dependency.
+
+## [0.25.2] - 2026-11-12
+
+### Security
+
+- Pin `hono` 4.13.16 and `@hono/node-server` 2.1.6 (through the MCP SDK, and in the OpenClaw agent image) for GHSA-4m76-xfj5-7975, GHSA-h7mg-cq63-vhpq, GHSA-3gg2-335m-rxc6, GHSA-46wx-v44x-9hh2, GHSA-4h7h-rv7c-7m2v, GHSA-qv5m-9pm6-hqp3 and GHSA-jpvv-r467-5p4w.
+
+## [0.25.1] - 2026-11-12
+
+### Fixed
+
+- The PR watcher uses far less of the GitHub API rate limit: GitHub reads revalidate with ETags (unchanged responses come back as 304s, which GitHub doesn't count), and failed tasks stop being polled once their PR is merged or closed.
+
 ## [0.24.2] - 2026-11-06
 
 ### Fixed

@@ -47,7 +47,7 @@ export function linkAccountsByEmailEnabled(env: NodeJS.ProcessEnv = process.env)
  * The account a provider identity already belongs to: its own row, else the
  * account a linked identity (`user_identities`) points at — one query.
  */
-async function findAccountByIdentity(
+export async function findAccountByIdentity(
   provider: string,
   externalId: string,
 ): Promise<typeof users.$inferSelect | null> {
@@ -65,7 +65,7 @@ async function findAccountByIdentity(
 }
 
 /** Record that `provider`/`externalId` signs in to `userId` (idempotent). */
-async function linkIdentity(
+export async function linkIdentity(
   userId: string,
   provider: string,
   profile: Pick<OAuthUser, "externalId" | "email">,
@@ -95,10 +95,18 @@ async function linkIdentity(
 export async function createSession(
   provider: string,
   profile: OAuthUser,
-  opts: { linkByEmail?: boolean } = {},
+  opts: { linkByEmail?: boolean; claimAccount?: string | null } = {},
 ): Promise<{ token: string; user: SessionUser }> {
   const found = await findAccountByIdentity(provider, profile.externalId);
   let existing = found ? [found] : [];
+
+  if (existing.length === 0 && opts.claimAccount) {
+    const [claimed] = await db.select().from(users).where(eq(users.id, opts.claimAccount));
+    if (claimed) {
+      await linkIdentity(claimed.id, provider, profile);
+      existing = [claimed];
+    }
+  }
 
   const asserted = profile.emailVerifiedByProvider ?? profile.emailVerified;
   if (existing.length === 0 && opts.linkByEmail && asserted && profile.email) {
@@ -113,6 +121,7 @@ export async function createSession(
     }
   }
 
+  if (existing[0]?.disabledAt) throw new Error("Account is disabled");
   let user: (typeof existing)[0];
 
   if (existing.length > 0) {
@@ -176,6 +185,41 @@ export async function createSession(
   };
 }
 
+// Keep the server-only login reference off the user object returned by
+// auth routes. PAT validation never registers a login here.
+const logins = new WeakMap<SessionUser, string>();
+export function loginSessionId(user: SessionUser): string | undefined {
+  return logins.get(user);
+}
+
+function withinLifetime(
+  createdAt: Date,
+  lastSeenAt: Date | null,
+  now: Date,
+  limits: Awaited<ReturnType<typeof sessionLifetimes>>,
+) {
+  return (
+    createdAt.getTime() + limits.maxMs > now.getTime() &&
+    (limits.idleMs === null || (lastSeenAt ?? createdAt).getTime() + limits.idleMs > now.getTime())
+  );
+}
+
+/** A queued request or a background tool call must never extend a login. */
+export async function loginSessionLive(id: string, userId: string): Promise<boolean> {
+  const [row] = await db
+    .select({
+      createdAt: sessions.createdAt,
+      lastSeenAt: sessions.lastSeenAt,
+      expiresAt: sessions.expiresAt,
+    })
+    .from(sessions)
+    .where(and(eq(sessions.id, id), eq(sessions.userId, userId)));
+  if (!row) return false;
+  const limits = await sessionLifetimes();
+  const now = new Date();
+  return row.expiresAt > now && withinLifetime(row.createdAt, row.lastSeenAt, now, limits);
+}
+
 /** Validate a session token and return the user if valid. */
 export async function validateSession(token: string): Promise<SessionUser | null> {
   const tokenHash = hashToken(token);
@@ -191,6 +235,7 @@ export async function validateSession(token: string): Promise<SessionUser | null
       userId: users.id,
       provider: users.provider,
       email: users.email,
+      disabledAt: users.disabledAt,
       displayName: users.displayName,
       username: users.username,
       avatarUrl: users.avatarUrl,
@@ -204,6 +249,7 @@ export async function validateSession(token: string): Promise<SessionUser | null
   if (rows.length === 0) return null;
 
   const row = rows[0];
+  if (row.disabledAt) return null;
 
   // Constant-time comparison of token hash (defense-in-depth)
   if (!timingSafeEqual(Buffer.from(row.tokenHash), Buffer.from(tokenHash))) return null;
@@ -215,11 +261,7 @@ export async function validateSession(token: string): Promise<SessionUser | null
   // sessions that already exist: past its max lifetime or idle too long, the
   // session is over (and removed).
   const lifetimes = await sessionLifetimes();
-  const lastSeen = row.lastSeenAt ?? row.sessionCreatedAt;
-  if (
-    row.sessionCreatedAt.getTime() + lifetimes.maxMs <= now.getTime() ||
-    (lifetimes.idleMs !== null && lastSeen.getTime() + lifetimes.idleMs <= now.getTime())
-  ) {
+  if (!withinLifetime(row.sessionCreatedAt, row.lastSeenAt, now, lifetimes)) {
     await db.delete(sessions).where(eq(sessions.id, row.sessionId));
     return null;
   }
@@ -233,16 +275,9 @@ export async function validateSession(token: string): Promise<SessionUser | null
       .where(eq(sessions.id, row.sessionId));
   }
 
-  return {
-    id: row.userId,
-    provider: row.provider,
-    email: row.email,
-    displayName: row.displayName,
-    username: row.username,
-    avatarUrl: row.avatarUrl,
-    workspaceId: row.defaultWorkspaceId,
-    workspaceRole: null, // resolved by auth middleware from header/cookie
-  };
+  const user = userFromLogin(row);
+  logins.set(user, row.sessionId);
+  return user;
 }
 
 /** Revoke a session by token. */
@@ -269,13 +304,14 @@ const WS_TOKEN_TTL_SECONDS = 30; // just enough for the WS upgrade
  * token is never stored), not in process memory. Expired rows are swept by
  * the housekeeping worker.
  */
-export async function createWsToken(userId: string): Promise<string> {
+export async function createWsToken(userId: string, loginSessionId?: string): Promise<string> {
   const token = randomBytes(32).toString("hex");
   // Expiry on the database's clock, as validation compares it: API pods'
   // clocks may disagree by more than the token lives.
   await db.insert(wsUpgradeTokens).values({
     tokenHash: hashToken(token),
     userId,
+    loginSessionId,
     expiresAt: sql`now() + make_interval(secs => ${WS_TOKEN_TTL_SECONDS})`,
   });
   return token;
@@ -297,6 +333,7 @@ export async function validateWsToken(token: string): Promise<SessionUser | null
     .where(eq(wsUpgradeTokens.tokenHash, hashToken(token)))
     .returning({
       userId: wsUpgradeTokens.userId,
+      loginSessionId: wsUpgradeTokens.loginSessionId,
       live: sql<boolean>`${wsUpgradeTokens.expiresAt} > now()`,
     });
 
@@ -309,6 +346,7 @@ export async function validateWsToken(token: string): Promise<SessionUser | null
       userId: users.id,
       provider: users.provider,
       email: users.email,
+      disabledAt: users.disabledAt,
       displayName: users.displayName,
       username: users.username,
       avatarUrl: users.avatarUrl,
@@ -320,7 +358,18 @@ export async function validateWsToken(token: string): Promise<SessionUser | null
 
   if (rows.length === 0) return null;
 
-  const row = rows[0];
+  if (rows[0].disabledAt) return null;
+  const user = userFromLogin(rows[0]);
+  if (entry.loginSessionId) logins.set(user, entry.loginSessionId);
+  return user;
+}
+
+function userFromLogin(
+  row: Pick<SessionUser, "provider" | "email" | "displayName" | "username" | "avatarUrl"> & {
+    userId: string;
+    defaultWorkspaceId: string | null;
+  },
+): SessionUser {
   return {
     id: row.userId,
     provider: row.provider,

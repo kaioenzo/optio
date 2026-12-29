@@ -4,12 +4,17 @@ import {
   getGitToken,
   isTrustedGitHost,
 } from "../services/git-token-service.js";
+import {
+  isSharedGitTokenRefused,
+  repoAdmissionRefusal,
+} from "../services/shared-git-token-policy.js";
 import { createGitPlatform } from "../services/git-platform/index.js";
 import { retrieveSecretWithFallback } from "../services/secret-service.js";
 import type { FastifyInstance } from "fastify";
 import type { ZodTypeProvider } from "fastify-type-provider-zod";
 import { z } from "zod";
 import * as repoService from "../services/repo-service.js";
+import { defaultPodScope } from "../services/pod-isolation.js";
 import {
   validateCpuQuantity,
   validateMemoryQuantity,
@@ -18,6 +23,8 @@ import {
   parseMemoryMi,
   parseRepoUrl,
   AGENT_TYPES,
+  autoMergeStamp,
+  requireAutoMergeConfirmation,
 } from "@optio/shared";
 import { modelBelongsToAgent } from "../services/agent-options-service.js";
 import { requireRole } from "../plugins/auth.js";
@@ -31,6 +38,8 @@ import { RepoSchema } from "../schemas/integration.js";
 import { resolveReviewConfig } from "../services/review-config.js";
 import * as optioSettingsService from "../services/optio-settings-service.js";
 import { withManagedBy } from "../services/config/managed.js";
+import { auditAutoMergeSetting } from "../services/audit.js";
+import { mergeConfirmationRequired } from "../services/deployment-settings.js";
 
 const createRepoSchema = z
   .object({
@@ -53,8 +62,33 @@ const updateRepoSchema = z
     imagePreset: z.string().optional(),
     extraPackages: z.string().optional(),
     setupCommands: z.string().optional(),
+    worktreeSetup: z
+      .object({
+        commands: z
+          .string()
+          .max(20_000)
+          .regex(/\S/)
+          .refine((value) => !value.includes("\0")),
+        reviews: z.boolean().optional(),
+      })
+      .strict()
+      .nullable()
+      .optional()
+      .describe(
+        "Admin commands for fresh default-branch worktrees. Reviews require explicit opt-in. Null clears setup.",
+      ),
     customDockerfile: z.string().nullable().optional(),
-    autoMerge: z.boolean().optional(),
+    autoMerge: z
+      .boolean()
+      .optional()
+      .describe(
+        "Merge PRs by itself; with the deployment's merge confirmation on, turning it on " +
+          "needs `autoMergeConfirmed: true`",
+      ),
+    autoMergeConfirmed: z
+      .boolean()
+      .optional()
+      .describe("The person ticked the checkbox AND accepted the confirmation dialog"),
     cautiousMode: z.boolean().optional(),
     defaultAgentType: z
       .enum([...AGENT_TYPES] as [string, ...string[]])
@@ -88,9 +122,23 @@ const updateRepoSchema = z
     maxConcurrentTasks: z.number().int().min(1).max(50).optional(),
     maxPodInstances: z.number().int().min(1).max(20).optional(),
     maxAgentsPerPod: z.number().int().min(1).max(50).optional(),
+    podScope: z
+      .enum(["repo", "run"])
+      .nullable()
+      .optional()
+      .describe(
+        "What the repo's pods are shared across: `repo` (one long-lived pod, a worktree " +
+          "per run) or `run` (every task and PR review gets a pod of its own, removed " +
+          "when idle with its volumes). Null = the deployment's default (OPTIO_POD_SCOPE).",
+      ),
     reviewEnabled: z.boolean().optional(),
     reviewTrigger: z.string().optional(),
     reviewPromptTemplate: z.string().nullable().optional(),
+    reviewDepth: z
+      .enum(["thorough", "light"])
+      .nullable()
+      .optional()
+      .describe("How deep a code review goes; null = the workspace's (thorough by default)"),
     testCommand: z.string().optional(),
     reviewAgentType: z
       .enum([...AGENT_TYPES] as [string, ...string[]])
@@ -196,6 +244,14 @@ const RepoBrowseQuerySchema = z
       .enum(["github", "gitlab", "codecommit"])
       .optional()
       .describe("The git platform to list; defaults to github"),
+    host: z
+      .string()
+      .max(253)
+      .optional()
+      .describe(
+        "Which of the platform's hosts to list (one of the response's `hosts`); " +
+          "defaults to the first",
+      ),
   })
   .describe("Search for the platform-neutral Add repository picker");
 
@@ -204,38 +260,57 @@ const RepoBrowseResponseSchema = z
     repos: BrowseResponseSchema.shape.repos,
     platform: z.enum(["github", "gitlab", "codecommit"]),
     host: z.string().nullable().describe("The platform host that was listed"),
+    hosts: z
+      .array(z.string())
+      .describe("Every host of the platform the picker can list, the default first"),
     error: z.string().optional().describe("Why the list is empty; a pasted URL still works"),
   })
   .describe("Repositories the person's (else the organization's) git credentials can access");
 
+const bareHost = (host: string) =>
+  host
+    .trim()
+    .replace(/^https?:\/\//i, "")
+    .replace(/\/+$/, "");
+
 /**
- * Where `GET /api/repos/browse` lists a platform. GitLab: the GITLAB_HOST
- * secret the setup wizard saves, else the first self-managed host in
- * GITLAB_HOSTS, else the host of a GitLab repo the workspace already has,
- * else gitlab.com.
+ * The hosts `GET /api/repos/browse` can list a platform on, the default
+ * first. GitLab: the GITLAB_HOST secret the setup wizard saves, then the
+ * self-managed hosts in GITLAB_HOSTS, then the hosts of the GitLab repos the
+ * workspace already has, then gitlab.com when GITLAB_HOSTS names it — or
+ * when there is nothing else.
  */
-async function browseLocation(
+async function browseHosts(
   platform: GitPlatformType,
   workspaceId: string | null,
-): Promise<PlatformLocation> {
-  if (platform === "github") return { host: "github.com", apiBaseUrl: "https://api.github.com" };
-  let host = await retrieveSecretWithFallback("GITLAB_HOST", "global", workspaceId).catch(() => "");
-  if (!host) {
-    const env = process.env.GITLAB_HOSTS ?? process.env.OPTIO_GITLAB_HOSTS ?? "";
-    host =
-      env
-        .split(",")
-        .map((h) => h.trim())
-        .find((h) => h && h.toLowerCase() !== "gitlab.com") ?? "";
+): Promise<string[]> {
+  if (platform === "github") return ["github.com"];
+  if (platform !== "gitlab") return [];
+  const found: string[] = [];
+  found.push(
+    await retrieveSecretWithFallback("GITLAB_HOST", "global", workspaceId).catch(() => ""),
+  );
+  const listed = (process.env.GITLAB_HOSTS ?? process.env.OPTIO_GITLAB_HOSTS ?? "")
+    .split(",")
+    .map(bareHost);
+  const isDotCom = (h: string) => h.toLowerCase() === "gitlab.com";
+  found.push(...listed.filter((h) => !isDotCom(h)));
+  const repos = await repoService.listRepos(workspaceId).catch(() => []);
+  for (const r of repos as Array<{ gitPlatform?: string | null; repoUrl: string }>) {
+    if (r.gitPlatform === "gitlab") found.push(parseRepoUrl(r.repoUrl)?.host ?? "");
   }
-  if (!host) {
-    const repos = await repoService.listRepos(workspaceId).catch(() => []);
-    const gitlab = repos.find((r: { gitPlatform?: string | null }) => r.gitPlatform === "gitlab");
-    if (gitlab) host = parseRepoUrl(gitlab.repoUrl)?.host ?? "";
+  found.push(...listed.filter(isDotCom));
+  const hosts: string[] = [];
+  for (const h of found.map((f) => bareHost(f ?? ""))) {
+    if (h && !hosts.some((seen) => seen.toLowerCase() === h.toLowerCase())) hosts.push(h);
   }
-  host = (host || "gitlab.com").replace(/^https?:\/\//, "").replace(/\/+$/, "");
-  return { host, apiBaseUrl: `https://${host}/api/v4` };
+  return hosts.length ? hosts : ["gitlab.com"];
 }
+
+const locationOf = (platform: GitPlatformType, host: string): PlatformLocation =>
+  platform === "github"
+    ? { host: "github.com", apiBaseUrl: "https://api.github.com" }
+    : { host, apiBaseUrl: `https://${host}/api/v4` };
 
 const DetectResponseSchema = z.object({ detected: z.unknown() });
 
@@ -265,6 +340,12 @@ const BranchesResponseSchema = z
   })
   .describe("Branches of a repository, the default branch first");
 
+/** The picker's answer when only the deployment's token could list repos and it may not. */
+const BROWSE_SHARED_TOKEN_REFUSED =
+  "The shared git token is only used for repositories a deployment admin allowed, so it " +
+  "can't list repositories. Add your own token as a private secret (Connections) to browse, " +
+  "or paste the repository URL.";
+
 export async function repoRoutes(rawApp: FastifyInstance) {
   const app = rawApp.withTypeProvider<ZodTypeProvider>();
 
@@ -290,13 +371,15 @@ export async function repoRoutes(rawApp: FastifyInstance) {
       let token: string;
       try {
         token = await getGitHubToken({ server: true, workspaceId: req.user?.workspaceId ?? null });
-      } catch {
+      } catch (err) {
         return reply.send({
           repos: [],
           page,
           perPage,
           hasMore: false,
-          error: "No GitHub credentials configured — add a GITHUB_TOKEN secret or a GitHub App.",
+          error: isSharedGitTokenRefused(err)
+            ? BROWSE_SHARED_TOKEN_REFUSED
+            : "No GitHub credentials configured — add a GITHUB_TOKEN secret or a GitHub App.",
         });
       }
       try {
@@ -327,7 +410,8 @@ export async function repoRoutes(rawApp: FastifyInstance) {
           "the organization's) can reach, for the Add repository picker: GitLab " +
           "projects the token is a member of (`/projects?membership=true`), GitHub " +
           "repos as `/api/repos/github/accessible` lists them. `q` searches " +
-          "server-side. Requires `member` role.",
+          "server-side. With several GitLab servers, `hosts` names them and " +
+          "`host` picks which one to list. Requires `member` role.",
         tags: ["Repos & Integrations"],
         querystring: RepoBrowseQuerySchema,
         response: { 200: RepoBrowseResponseSchema },
@@ -341,17 +425,30 @@ export async function repoRoutes(rawApp: FastifyInstance) {
           repos: [],
           platform,
           host: "",
+          hosts: [],
           error: "Listing CodeCommit repositories is not supported — paste the URL instead.",
         });
-      const at = await browseLocation(platform, workspaceId);
-      if (!(await isTrustedGitHost({ host: at.host, platform }))) {
+      const hosts = await browseHosts(platform, workspaceId);
+      const asked = req.query.host?.trim().toLowerCase();
+      const host = asked ? hosts.find((h) => h.toLowerCase() === asked) : hosts[0];
+      // A host is chosen from the list, never typed: credentials only go to
+      // hosts this workspace is already set up with.
+      if (!host) {
         return reply.send({
           repos: [],
           platform,
-          host: at.host,
-          error:
-            "A deployment operator must list this host in GITHUB_HOSTS / GITLAB_HOSTS before using stored credentials.",
+          host: null,
+          hosts,
+          error: "That host is not one of this workspace's — paste the URL instead.",
         });
+      }
+      const at = locationOf(platform, host);
+      const empty = (error: string) =>
+        reply.send({ repos: [], platform, host: at.host, hosts, error });
+      if (!(await isTrustedGitHost({ host: at.host, platform }))) {
+        return empty(
+          "A deployment operator must list this host in GITHUB_HOSTS / GITLAB_HOSTS before using stored credentials.",
+        );
       }
       let token: string;
       try {
@@ -361,37 +458,24 @@ export async function repoRoutes(rawApp: FastifyInstance) {
             ? { server: true, workspaceId }
             : { userId: req.user?.id, workspaceId, host: at.host },
         );
-      } catch {
-        return reply.send({
-          repos: [],
-          platform,
-          host: at.host,
-          error:
-            platform === "gitlab"
-              ? "No GitLab token — add your own GITLAB_TOKEN under Settings, or ask an admin for the organization's."
-              : `No ${platform} credentials configured.`,
-        });
+      } catch (err) {
+        if (isSharedGitTokenRefused(err)) return empty(BROWSE_SHARED_TOKEN_REFUSED);
+        return empty(
+          platform === "gitlab"
+            ? "No GitLab token — add your own GITLAB_TOKEN under Settings, or ask an admin for the organization's."
+            : `No ${platform} credentials configured.`,
+        );
       }
       const git = createGitPlatform(platform, token);
       if (!git.browseRepositories) {
-        return reply.send({
-          repos: [],
-          platform,
-          host: at.host,
-          error: `Listing ${platform} repositories is not supported — paste the URL instead.`,
-        });
+        return empty(`Listing ${platform} repositories is not supported — paste the URL instead.`);
       }
       try {
         const repos = await git.browseRepositories(req.query.q ?? "", at, { perPage: 50 });
-        reply.send({ repos, platform, host: at.host });
+        return reply.send({ repos, platform, host: at.host, hosts });
       } catch (err) {
         req.log.warn({ err, platform, host: at.host }, "Browsing accessible repos failed");
-        reply.send({
-          repos: [],
-          platform,
-          host: at.host,
-          error: "Failed to list repositories",
-        });
+        return empty("Failed to list repositories");
       }
     },
   );
@@ -453,8 +537,18 @@ export async function repoRoutes(rawApp: FastifyInstance) {
       reply.send({
         repo: {
           ...repo,
+          defaultPodScope: defaultPodScope(),
           effectiveReviewAgentType: resolved.agentType,
           effectiveReviewModel: resolved.model,
+          // The depth a review takes when the repo sets none (review-defaults.ts).
+          workspaceReviewDepth: globalSettings?.reviewDepth ?? "thorough",
+          // "Confirmed on <date> by <name>" next to the auto-merge checkbox.
+          autoMergeConfirmedByName:
+            repo.autoMerge && repo.autoMergeConfirmedAt
+              ? await repoService
+                  .autoMergeConfirmerName(repo.autoMergeConfirmedBy)
+                  .catch(() => null)
+              : null,
         },
       });
     },
@@ -529,6 +623,7 @@ export async function repoRoutes(rawApp: FastifyInstance) {
         response: {
           201: RepoResponseSchema,
           400: ErrorResponseSchema,
+          403: ErrorResponseSchema,
           409: ErrorResponseSchema,
         },
       },
@@ -546,6 +641,25 @@ export async function repoRoutes(rawApp: FastifyInstance) {
         return reply.status(409).send({ error: "This repository has already been added" });
       }
 
+      // "Shared git token only for allowed repos": a repo only the
+      // deployment's token could open needs a deployment admin's allowance.
+      const notAllowed = await repoAdmissionRefusal(body.repoUrl, {
+        userId: req.user?.id,
+        workspaceId,
+        platformHint: body.gitPlatform ?? undefined,
+      });
+      if (notAllowed) {
+        logAction({
+          workspaceId,
+          userId: req.user?.id,
+          action: "repo.create",
+          params: { repoUrl: body.repoUrl, fullName: body.fullName },
+          result: { refused: "shared_git_token" },
+          success: false,
+        }).catch(() => {});
+        return reply.status(403).send({ error: notAllowed });
+      }
+
       const repo = await repoService.createRepo({
         ...body,
         workspaceId,
@@ -554,7 +668,10 @@ export async function repoRoutes(rawApp: FastifyInstance) {
       try {
         const { detectRepoConfig } = await import("../services/repo-detect-service.js");
         // The detector checks deployment-approved destinations before resolving credentials.
-        const detected = await detectRepoConfig(body.repoUrl);
+        const detected = await detectRepoConfig(body.repoUrl, {
+          workspaceId,
+          platformHint: body.gitPlatform ?? undefined,
+        });
         if (detected.imagePreset !== "base" || detected.testCommand) {
           await repoService.updateRepo(repo.id, {
             imagePreset: detected.imagePreset,
@@ -607,7 +724,16 @@ export async function repoRoutes(rawApp: FastifyInstance) {
       if (wsId && existing.workspaceId !== wsId) {
         return reply.status(404).send({ error: "Repo not found" });
       }
-      const body = req.body;
+      const { autoMergeConfirmed, ...body } = req.body;
+      // The checkbox AND the dialog, when the deployment asks for both
+      // (shared work/auto-merge.ts); saving it on again doesn't ask twice.
+      const mergeChange = { autoMerge: body.autoMerge, autoMergeConfirmed };
+      const unconfirmed = requireAutoMergeConfirmation(
+        mergeChange,
+        existing,
+        await mergeConfirmationRequired(),
+      );
+      if (unconfirmed) return reply.status(400).send({ error: unconfirmed });
 
       const resourceErrors: string[] = [];
       if (body.cpuRequest) {
@@ -661,13 +787,23 @@ export async function repoRoutes(rawApp: FastifyInstance) {
         }
       }
 
-      const repo = await repoService.updateRepo(id, body);
+      const repo = await repoService.updateRepo(id, {
+        ...body,
+        ...autoMergeStamp(mergeChange, req.user?.id ?? null),
+      });
       if (!repo) return reply.status(404).send({ error: "Repo not found" });
+      void auditAutoMergeSetting(req, mergeChange, { type: "repo", id }, existing);
       logAction({
         workspaceId: req.user?.workspaceId ?? null,
         userId: req.user?.id,
         action: "repo.update",
-        params: { repoId: id, ...body },
+        params: {
+          repoId: id,
+          ...body,
+          worktreeSetup: body.worktreeSetup
+            ? { enabled: true, reviews: !!body.worktreeSetup.reviews }
+            : body.worktreeSetup,
+        },
         result: { id },
         success: true,
       }).catch(() => {});
@@ -742,7 +878,10 @@ export async function repoRoutes(rawApp: FastifyInstance) {
 
       try {
         const { detectRepoConfig } = await import("../services/repo-detect-service.js");
-        const detected = await detectRepoConfig(repo.repoUrl);
+        const detected = await detectRepoConfig(repo.repoUrl, {
+          workspaceId: repo.workspaceId ?? null,
+          platformHint: (repo.gitPlatform as GitPlatformType | null) ?? undefined,
+        });
         await repoService.updateRepo(id, {
           imagePreset: detected.imagePreset,
           testCommand: detected.testCommand ?? undefined,

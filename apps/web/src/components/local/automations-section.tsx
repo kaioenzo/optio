@@ -18,6 +18,7 @@ import { useRouter } from "next/navigation";
 import { api } from "@/lib/api-client";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
+import { WebhookSigning } from "@/components/triggers/webhook-signing";
 import { randomSlug } from "@/lib/random-slug";
 import {
   BookOpen,
@@ -35,7 +36,7 @@ import {
 import { useFeatures } from "@/hooks/use-features";
 import { AgentAvatar } from "@/components/agent-avatar";
 import { workOrigin } from "@optio/shared";
-import { triggerTypeIcon } from "@/components/brand-icon";
+import { triggerLabel, triggerTypeIcon } from "@/components/brand-icon";
 import {
   featureAllows,
   featureFilter,
@@ -45,6 +46,7 @@ import {
   isSelfSecretTriggerType,
 } from "@optio/shared";
 import {
+  newTriggerSecret,
   CopyButton,
   SECRET_HEADER,
   TriggerSecretDialog,
@@ -184,6 +186,8 @@ export function triggerSummary(trigger: any): string {
     case "sentry":
     case "alertmanager":
     case "datadog":
+    // Made in the Work form (this form doesn't offer it), listed here.
+    case "jenkins":
       return eventTriggerSummary(trigger.type, c);
     default:
       return "";
@@ -828,9 +832,8 @@ interface MintedSecret {
 }
 
 /**
- * A create's 201 carries a self-secret trigger's (Pylon, Alertmanager,
- * Datadog) secret this once. Keep it out of the list the UI holds on to
- * (reads say `hasSecret`), and hand it back to show once.
+ * Keep credentials out of the saved list. Only server-minted tokens
+ * need the one-time dialog. The generic signing key was shown in the form.
  */
 function withoutSecret(trigger: any): {
   trigger: any;
@@ -838,14 +841,17 @@ function withoutSecret(trigger: any): {
 } {
   const c = (trigger?.config ?? {}) as Record<string, unknown>;
   if (
-    !isSelfSecretTriggerType(String(trigger?.type ?? "")) ||
+    (trigger?.type !== "webhook" && !isSelfSecretTriggerType(String(trigger?.type ?? ""))) ||
     typeof c.secret !== "string" ||
     !c.secret
   ) {
     return { trigger, secret: null };
   }
   const { secret, ...rest } = c;
-  return { trigger: { ...trigger, config: { ...rest, hasSecret: true } }, secret: String(secret) };
+  return {
+    trigger: { ...trigger, config: { ...rest, hasSecret: true } },
+    secret: trigger.type === "webhook" ? null : String(secret),
+  };
 }
 
 /** Trigger config editor. Returns the (type, config) pair on submit. */
@@ -870,6 +876,13 @@ function AddTriggerForm({
 
   // schedule / webhook / ticket
   const [cron, setCron] = useState(String(c.cronExpression ?? "0 9 * * 1-5"));
+  const [webhookKey, setWebhookKey] = useState<string | undefined>(() =>
+    initialTypeProp === "webhook" && initialConfig
+      ? typeof c.secret === "string"
+        ? c.secret
+        : undefined
+      : newTriggerSecret(),
+  );
   const [path, setPath] = useState(String(c.path ?? `local-${randomSlug()}`));
   const [source, setSource] = useState<(typeof TICKET_SOURCES)[number]>(
     (c.source as any) ?? (featureAllows("ticketSources", "github", features) ? "github" : "gitlab"),
@@ -1006,7 +1019,7 @@ function AddTriggerForm({
         return { cronExpression: cron.trim() };
       case "webhook":
         if (!path.trim()) return "Webhook path is required";
-        return { path: path.trim() };
+        return { path: path.trim(), ...(webhookKey ? { secret: webhookKey } : {}) };
       case "ticket": {
         const l = list(labels);
         return { source, ...(l.length ? { labels: l } : {}) };
@@ -1252,6 +1265,7 @@ function AddTriggerForm({
               POST {origin}/api/hooks/{path.trim()}
             </p>
           )}
+          <WebhookSigning pending={webhookKey} onChange={setWebhookKey} />
         </>
       )}
 
@@ -2202,7 +2216,8 @@ function AutomationEditor({
                 return <Icon className="w-3.5 h-3.5 text-text-muted" />;
               })()}
               <span className="font-mono text-text-muted truncate flex-1">
-                {TRIGGER_META[trigger.type].label}: {triggerSummary(trigger)}
+                {TRIGGER_META[trigger.type as TriggerType]?.label ?? triggerLabel(trigger.type)}:{" "}
+                {triggerSummary(trigger)}
               </span>
               <button
                 type="button"

@@ -1,8 +1,13 @@
 import type {
   AnySignInSettings,
+  InstanceUpdatePlan,
+  PrCheckDetails,
   SignInProviderTestResult,
   PublicSignInProvider,
 } from "@optio/shared";
+import type { RepoPolicyView, WorkspacePolicyView } from "./agent-policy-api";
+
+import type { AuditPage, AuditSettings } from "./audit";
 /**
  * All API requests are routed through the Next.js BFF proxy at /api/[...path].
  * The proxy reads the HttpOnly session cookie server-side and forwards it as a
@@ -11,6 +16,7 @@ import type {
 
 import type {
   DeploymentFeatures,
+  UsageMetrics,
   UsageQuery,
   UsageResponse,
   SaveUsageBudget,
@@ -29,6 +35,7 @@ import type {
   VerifyAgentCredentialResult,
   CreateModelProviderInput,
   LocalTranscriptEntry,
+  SessionSubagent,
   ModelProvider,
   PickableSecret,
   RemoteWorkspaceProviderId,
@@ -46,6 +53,25 @@ import type {
 } from "@optio/shared";
 import type { ConfigApplyResult, ConfigStatus, ExportedManifest } from "@optio/shared";
 import type { PrAgentAction, PrInboxResponse } from "@optio/shared";
+import { signInPath } from "./sign-in-path";
+
+export type DeploymentUsageReportGroup =
+  "workspace" | "person" | "repo" | "model" | "agent" | "month";
+export interface DeploymentUsageReportQuery {
+  from: string;
+  to: string;
+  groupBy: DeploymentUsageReportGroup;
+}
+export interface DeploymentUsageReport {
+  from: string;
+  to: string;
+  groupBy: DeploymentUsageReportGroup;
+  totals: UsageMetrics;
+  rows: Array<UsageMetrics & { key: string | null; name: string }>;
+  truncated: boolean;
+}
+const reportParams = (q: DeploymentUsageReportQuery) =>
+  new URLSearchParams({ from: q.from, to: q.to, groupBy: q.groupBy }).toString();
 
 /** Read the current workspace ID from localStorage (set by workspace switcher). */
 function getWorkspaceId(): string | null {
@@ -62,7 +88,7 @@ function forgetStaleWorkspace(wsId: string): void {
   window.location.reload();
 }
 
-async function request<T>(path: string, opts?: RequestInit): Promise<T> {
+export async function request<T>(path: string, opts?: RequestInit): Promise<T> {
   const headers: Record<string, string> = { ...(opts?.headers as Record<string, string>) };
   if (opts?.body) {
     headers["Content-Type"] = "application/json";
@@ -135,18 +161,60 @@ export interface SignInProviderView {
   updatedAt: string | null;
 }
 
+/**
+ * Where a deployment setting's value comes from: saved in the app, the
+ * environment's default, or pinned by the deployment's config (`configEnv`
+ * names the variable; the app can't change it).
+ */
+type DeploymentSettingSource = "app" | "environment" | "config";
+/** What to look for in the record of run credentials (Settings → Access → Credential use). */
+export interface CredentialUseQuery {
+  /** A pasted value: matched by fingerprint on the server, never stored. */
+  value?: string;
+  fingerprint?: string;
+  name?: string;
+  credentialId?: string;
+  from?: string;
+  to?: string;
+  limit?: number;
+}
+
+/** One credential a run was given: identities only, never a value. */
+export interface CredentialUse {
+  id: string;
+  runKind: "task" | "job-run" | "review" | "agent-turn" | "session" | string;
+  runId: string;
+  workspaceId: string | null;
+  workspaceName: string | null;
+  userId: string | null;
+  userName: string | null;
+  userEmail: string | null;
+  repoUrl: string | null;
+  kind: string;
+  scope: string;
+  name: string;
+  credentialId: string | null;
+  host: string | null;
+  fingerprint: string | null;
+  usedAt: string;
+}
+
 /** An on / off deployment behaviour (Settings → Access). */
 interface DeploymentSwitch {
   value: boolean;
-  source: "app" | "environment";
+  source: DeploymentSettingSource;
   environment: boolean;
+  /** With source `config`: the env var in the deployment config that sets it. */
+  configEnv?: string;
 }
 
 /** A whole-number deployment limit (Settings → Access); null: no limit. */
 export interface DeploymentLimit {
   value: number | null;
-  source: "app" | "environment";
+  source: DeploymentSettingSource;
   environment: number | null;
+  /** With source `config`: the env var in the deployment config that sets it. */
+  configEnv?: string;
   min: number;
   max: number;
 }
@@ -163,6 +231,15 @@ export interface AccountCredentials {
   apiKeys: ApiKeySummary[];
 }
 
+/** One shared git token allowlist entry: a workspace (by slug) and a repo pattern. */
+export interface SharedGitTokenRule {
+  workspace: string;
+  pattern: string;
+}
+
+/** The deployment's git token only for allowed repos (off by default), and the allowlist. */
+export type SharedGitTokenSettings = DeploymentSwitch & { repos: SharedGitTokenRule[] };
+
 export interface DeploymentSettings {
   remoteWorkspaces?: DeploymentSwitch;
   workspaceCreation: {
@@ -176,8 +253,46 @@ export interface DeploymentSettings {
   sessionMaxHours?: DeploymentLimit;
   sessionIdleMinutes?: DeploymentLimit;
   cliKeyMaxDays?: DeploymentLimit;
+  /** Deployment admins are admins of every workspace, member or not (off by default). */
+  deploymentAdminsAllWorkspaces?: DeploymentSwitch;
+  /** Days to keep logs, transcripts and prompts (null = keep forever). */
+  runRetention?: DeploymentLimit;
+  /** Automatic merging needs the checkbox and a confirmation (off by default). */
+  mergeConfirmation?: DeploymentSwitch;
   canEdit: boolean;
   mayCreateWorkspace: boolean;
+}
+
+/** A deployment admin who is an admin of a workspace through the grant (members list). */
+export interface WorkspaceDeploymentAdminRow {
+  userId: string;
+  email: string;
+  displayName: string;
+  avatarUrl: string | null;
+  /** Their own membership role there; null when they aren't a member. */
+  membershipRole: "admin" | "member" | "viewer" | null;
+}
+
+/** Whether a deployment admin has paused all agent work (Settings → Access → Agent work). */
+export interface AgentWorkPause {
+  paused: boolean;
+  reason: string | null;
+  pausedAt: string | null;
+  pausedBy: { id: string; name: string | null } | null;
+  /** The pause came with "Stop everything". */
+  stopped: boolean;
+  canEdit: boolean;
+}
+
+/** What "Stop everything" cancelled. */
+export interface AgentWorkStopCounts {
+  tasks: number;
+  jobRuns: number;
+  reviews: number;
+  agents: number;
+  sessions: number;
+  terminals: number;
+  skipped: number;
 }
 
 export interface DeploymentAdmin {
@@ -229,6 +344,9 @@ export const api = {
     sessionMaxHours?: number | null;
     sessionIdleMinutes?: number | null;
     cliKeyMaxDays?: number | null;
+    deploymentAdminsAllWorkspaces?: boolean | null;
+    runRetentionDays?: number | null;
+    mergeConfirmation?: boolean | null;
   }) =>
     request<DeploymentSettings>("/api/deployment-settings", {
       method: "PUT",
@@ -253,6 +371,61 @@ export const api = {
       `/api/admin/users/${encodeURIComponent(userId)}/api-keys/${encodeURIComponent(keyId)}`,
       { method: "DELETE" },
     ),
+
+  getAgentWorkPause: () => request<AgentWorkPause>("/api/agent-work/pause"),
+  setAgentWorkPause: (data: { paused: boolean; reason?: string }) =>
+    request<AgentWorkPause>("/api/agent-work/pause", {
+      method: "PUT",
+      body: JSON.stringify(data),
+    }),
+  stopAllAgentWork: (reason: string) =>
+    request<AgentWorkPause & { cancelled: AgentWorkStopCounts }>("/api/agent-work/stop", {
+      method: "POST",
+      body: JSON.stringify({ reason, confirmStop: true }),
+    }),
+  searchCredentialUse: (query: CredentialUseQuery) =>
+    request<{ rows: CredentialUse[]; truncated: boolean; fingerprint: string | null }>(
+      "/api/credential-use/search",
+      { method: "POST", body: JSON.stringify(query) },
+    ),
+  /** The same search as CSV text. */
+  exportCredentialUse: async (query: CredentialUseQuery): Promise<string> => {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    const wsId = getWorkspaceId();
+    if (wsId) headers["x-workspace-id"] = wsId;
+    const res = await fetch("/api/credential-use/export", {
+      method: "POST",
+      headers,
+      body: JSON.stringify(query),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.error ?? `API error: ${res.status}`);
+    }
+    return res.text();
+  },
+  getSharedGitToken: () =>
+    request<SharedGitTokenSettings>("/api/deployment-settings/shared-git-token"),
+  updateSharedGitToken: (data: { restricted?: boolean | null; repos?: SharedGitTokenRule[] }) =>
+    request<SharedGitTokenSettings>("/api/deployment-settings/shared-git-token", {
+      method: "PUT",
+      body: JSON.stringify(data),
+    }),
+
+  // Agent policy (docs/agent-policy.md)
+  getAgentPolicy: () => request<WorkspacePolicyView>("/api/agent-policy"),
+  setAgentPolicy: (data: { builtInRules?: boolean; denyRules?: string[] }) =>
+    request<WorkspacePolicyView>("/api/agent-policy", {
+      method: "PUT",
+      body: JSON.stringify(data),
+    }),
+  getRepoAgentPolicy: (repoId: string) =>
+    request<RepoPolicyView>(`/api/repos/${encodeURIComponent(repoId)}/agent-policy`),
+  setRepoAgentPolicy: (repoId: string, data: { denyRules: string[] }) =>
+    request<RepoPolicyView>(`/api/repos/${encodeURIComponent(repoId)}/agent-policy`, {
+      method: "PUT",
+      body: JSON.stringify(data),
+    }),
 
   // Tasks
   listTasks: (params?: { state?: string; limit?: number; offset?: number }) => {
@@ -517,10 +690,22 @@ export const api = {
 
   listTicketProviders: () => request<{ providers: any[] }>("/api/tickets/providers"),
 
-  createTicketProvider: (data: { source: string; config: Record<string, unknown> }) =>
+  /** `workspaceId`: the workspace the provider belongs to (default the one the request is made in). */
+  createTicketProvider: (data: {
+    source: string;
+    config: Record<string, unknown>;
+    workspaceId?: string;
+  }) =>
     request<{ provider: any }>("/api/tickets/providers", {
       method: "POST",
       body: JSON.stringify(data),
+    }),
+
+  /** Move a provider to another workspace (deployment admins). */
+  moveTicketProvider: (id: string, workspaceId: string) =>
+    request<{ provider: any }>(`/api/tickets/providers/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ workspaceId }),
     }),
 
   deleteTicketProvider: (id: string) =>
@@ -583,10 +768,13 @@ export const api = {
     }>(`/api/repos/github/accessible${query ? `?${query}` : ""}`);
   },
 
-  browseRepos: (params: { q?: string; platform?: "github" | "gitlab" | "codecommit" } = {}) => {
+  browseRepos: (
+    params: { q?: string; platform?: "github" | "gitlab" | "codecommit"; host?: string } = {},
+  ) => {
     const qs = new URLSearchParams();
     if (params.q) qs.set("q", params.q);
     if (params.platform) qs.set("platform", params.platform);
+    if (params.host) qs.set("host", params.host);
     const query = qs.toString();
     return request<{
       repos: Array<{
@@ -600,6 +788,8 @@ export const api = {
       }>;
       platform: "github" | "gitlab" | "codecommit";
       host: string | null;
+      /** Every host of the platform that can be listed, the default first. */
+      hosts?: string[];
       error?: string;
     }>(`/api/repos/browse${query ? `?${query}` : ""}`);
   },
@@ -655,11 +845,7 @@ export const api = {
       updateCheck?: boolean;
     }>("/api/cluster/version"),
 
-  triggerClusterUpdate: (targetVersion: string) =>
-    request<{ ok: boolean; targetVersion: string; message: string }>("/api/cluster/update", {
-      method: "POST",
-      body: JSON.stringify({ targetVersion }),
-    }),
+  getInstanceUpdatePlan: () => request<InstanceUpdatePlan>("/api/cluster/update-plan"),
 
   // GitHub Token Management
   getGithubTokenStatus: () =>
@@ -852,6 +1038,21 @@ export const api = {
     for (const [key, value] of Object.entries(query))
       if (value !== undefined && value !== "") params.set(key, String(value));
     return request<UsageResponse>(`/api/analytics/usage?${params}`);
+  },
+  /** Deployment admins: usage across every workspace (GET /api/admin/usage/report). */
+  getDeploymentUsageReport: (query: DeploymentUsageReportQuery) =>
+    request<DeploymentUsageReport>(`/api/admin/usage/report?${reportParams(query)}`),
+  /** The same report as a CSV file; each download is recorded in the action log. */
+  downloadDeploymentUsageReport: async (query: DeploymentUsageReportQuery): Promise<Blob> => {
+    const wsId = getWorkspaceId();
+    const res = await fetch(`/api/admin/usage/report.csv?${reportParams(query)}`, {
+      headers: wsId ? { "x-workspace-id": wsId } : {},
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.error ?? `API error: ${res.status}`);
+    }
+    return res.blob();
   },
   saveUsageBudget: (body: SaveUsageBudget) =>
     request<{ budgets: UsageBudget[] }>("/api/usage/budgets", {
@@ -1133,11 +1334,35 @@ export const api = {
     }),
 
   ldapLogin: (data: { username: string; password: string }) =>
-    request<{ code: string }>("/api/auth/ldap/login", {
+    request<{ code: string }>(signInPath("ldap"), {
       method: "POST",
       body: JSON.stringify(data),
     }),
   // OAuth / User Auth
+  listDiscoverableWorkspaces: () =>
+    request<{
+      workspaces: Array<{
+        id: string;
+        name: string;
+        slug: string;
+        description: string | null;
+        role: "member" | "viewer";
+      }>;
+    }>("/api/workspaces/discoverable"),
+
+  /** Join a discoverable workspace (the server checks the caller's groups). */
+  joinWorkspace: (id: string) =>
+    request<{ ok: boolean; role: "member" | "viewer" }>(`/api/workspaces/${id}/join`, {
+      method: "POST",
+    }),
+
+  /** The group pickers' search: the LDAP directory's groups and the ones seen. */
+  searchGroups: (q: string, limit = 50) =>
+    request<{
+      groups: Array<{ name: string; source: "ldap" | "seen" }>;
+      ldapError?: string;
+    }>(`/api/auth/groups?q=${encodeURIComponent(q)}&limit=${limit}`),
+
   getAuthProviders: () =>
     request<{
       providers: PublicSignInProvider[];
@@ -1245,6 +1470,7 @@ export const api = {
         workspaceRole: string | null;
         /** May change how everyone signs in (Settings → Sign-in). */
         deploymentAdmin?: boolean;
+        canManageDeploymentSecrets?: boolean;
       };
       authDisabled: boolean;
     }>("/api/auth/me"),
@@ -1286,7 +1512,8 @@ export const api = {
     );
   },
 
-  getSession: (id: string) => request<{ session: any }>(`/api/sessions/${id}`),
+  getSession: (id: string) =>
+    request<{ session: any; agentTerminal?: boolean }>(`/api/sessions/${id}`),
 
   createSession: (data: { repoUrl: string; title?: string }) =>
     request<{ session: any }>("/api/sessions", {
@@ -1338,6 +1565,8 @@ export const api = {
         name: string;
         slug: string;
         role: string;
+        /** Admin because the caller is a deployment admin, not by membership. */
+        viaDeploymentAdmin?: boolean;
       }>;
       /** The workspace this request was served in (absent from older APIs). */
       currentWorkspaceId?: string | null;
@@ -1355,13 +1584,21 @@ export const api = {
         autoJoinRole?: "member" | "viewer" | "admin";
         /** Pods get only the secrets a piece of work picks. */
         restrictPodSecrets?: boolean;
+        accessGroups?: string[];
+        accessGroupsRole?: "member" | "viewer";
         createdAt: string;
         updatedAt: string;
       };
       role: string;
     }>(`/api/workspaces/${id}`),
 
-  createWorkspace: (data: { name: string; slug: string; description?: string }) =>
+  createWorkspace: (data: {
+    name: string;
+    slug: string;
+    accessGroups?: string[];
+    accessGroupsRole?: "member" | "viewer";
+    description?: string;
+  }) =>
     request<{ workspace: any }>("/api/workspaces", {
       method: "POST",
       body: JSON.stringify(data),
@@ -1390,6 +1627,8 @@ export const api = {
         avatarUrl: string | null;
         createdAt: string;
       }>;
+      /** Deployment admins who are admins here through the grant (empty while that is off). */
+      deploymentAdmins?: WorkspaceDeploymentAdminRow[];
     }>(`/api/workspaces/${id}/members`),
 
   addWorkspaceMember: (workspaceId: string, userId: string, role?: string) =>
@@ -1659,6 +1898,20 @@ export const api = {
       body: JSON.stringify(data),
     }),
 
+  getPrChecks: (
+    prUrl: string,
+    signal: AbortSignal,
+    source: { sessionId?: string; taskId?: string } = {},
+  ) => {
+    const query = new URLSearchParams({ prUrl });
+    if (source.sessionId) query.set("sessionId", source.sessionId);
+    if (source.taskId) query.set("taskId", source.taskId);
+    return request<PrCheckDetails & { headSha: string; sessionSnapshot?: boolean }>(
+      `/api/pull-requests/checks?${query}`,
+      { signal },
+    );
+  },
+
   getPrStatus: (prUrl: string) =>
     request<{
       checksStatus: string;
@@ -1693,6 +1946,8 @@ export const api = {
     maxTurns?: number;
     defaultReviewAgentType?: string | null;
     defaultReviewModel?: string | null;
+    /** How deep a review goes on a repo that sets no depth of its own. */
+    reviewDepth?: "thorough" | "light";
   }) =>
     request<{ settings: any }>("/api/optio/settings", {
       method: "PUT",
@@ -1933,7 +2188,14 @@ export const api = {
 
   getWebhook: (id: string) => request<{ webhook: any }>(`/api/webhooks/${id}`),
 
-  createWebhook: (data: { url: string; events: string[]; secret?: string; description?: string }) =>
+  createWebhook: (data: {
+    url: string;
+    events: string[];
+    secret?: string;
+    description?: string;
+    /** generic or a chat service's format; null = by the URL (components/webhooks/webhook-format.tsx). */
+    format?: string | null;
+  }) =>
     request<{ webhook: any }>("/api/webhooks", {
       method: "POST",
       body: JSON.stringify(data),
@@ -1946,6 +2208,7 @@ export const api = {
       events?: string[];
       secret?: string | null;
       description?: string | null;
+      format?: string | null;
       active?: boolean;
     },
   ) =>
@@ -2064,6 +2327,33 @@ export const api = {
         infraEvents: number;
       };
     }>(`/api/activity${query ? `?${query}` : ""}`);
+  },
+
+  // ── Audit trail (docs/audit.md): workspace and deployment admins ──
+  listAudit: (query: string) => request<AuditPage>(`/api/audit${query ? `?${query}` : ""}`),
+  getAuditSettings: () => request<AuditSettings>("/api/audit/settings"),
+  setAuditRetention: (retentionDays: number | null) =>
+    request<AuditSettings>("/api/audit/settings", {
+      method: "PUT",
+      body: JSON.stringify({ retentionDays }),
+    }),
+  /** The export as a file (same filters as the list); the caller saves the blob. */
+  exportAudit: async (query: string): Promise<{ blob: Blob; filename: string }> => {
+    const headers: Record<string, string> = {};
+    const wsId = getWorkspaceId();
+    if (wsId) headers["x-workspace-id"] = wsId;
+    const res = await fetch(`/api/audit/export?${query}`, { headers });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw Object.assign(new Error(body.error ?? `API error: ${res.status}`), {
+        status: res.status,
+      });
+    }
+    const format = new URLSearchParams(query).get("format") ?? "csv";
+    return {
+      blob: await res.blob(),
+      filename: `optio-audit-${new Date().toISOString().slice(0, 10)}.${format}`,
+    };
   },
 
   // ── Work: every kind of work as one resource ──
@@ -2282,6 +2572,8 @@ export const api = {
       cached: boolean;
       refreshedAt: number | null;
       error?: string;
+      /** The probe's own error (can name the gateway): deployment admins only. */
+      errorDetail?: string;
       /** Where a machine-reported list came from ("Codex on MacBook-Pro"). */
       liveFrom?: string;
       catalog: unknown;
@@ -2376,6 +2668,27 @@ export const api = {
       { method: "DELETE" },
     ),
 
+  /**
+   * Claim a Claude Code or Codex session started outside Optio on a machine:
+   * its daemon finds the session (`key` is the id, or the resume command
+   * holding it) and Optio opens it as a terminal resuming it. Errors carry
+   * `details` (`not_found`, `outside_allowlist`, `session_live`, …) and the
+   * session as the machine found it in `body.session`.
+   */
+  claimLocalSession: (
+    hostId: string,
+    body: {
+      key: string;
+      agent?: "claude-code" | "codex";
+      title?: string;
+      permissionMode?: "auto" | "bypassPermissions" | "default";
+    },
+  ) =>
+    request<{ terminal: any; reused: boolean; session?: any }>(`/api/local/hosts/${hostId}/claim`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+
   /** One computer registered twice (its hostname changed): fold `id` (offline) into `intoHostId`. */
   mergeLocalHost: (id: string, intoHostId: string) =>
     request<{
@@ -2395,6 +2708,17 @@ export const api = {
   },
 
   getLocalTerminal: (id: string) => request<{ terminal: any }>(`/api/local/terminals/${id}`),
+
+  getPodSubagents: (id: string) =>
+    request<{ agents: SessionSubagent[] }>(`/api/sessions/${id}/subagents`),
+  getLocalSubagents: (id: string) =>
+    request<{ agents: SessionSubagent[]; backfilling: boolean }>(
+      `/api/local/terminals/${id}/subagents`,
+    ),
+  getLocalSubagentHistory: (id: string, agentId: string, after: number) =>
+    request<{ entries: LocalTranscriptEntry[] }>(
+      `/api/local/terminals/${id}/subagents/${encodeURIComponent(agentId)}?after=${after}&limit=250`,
+    ),
 
   /** The session's conversation (prompts, replies, tool calls); `after` = only entries past that seq. */
   getLocalTerminalTranscript: (id: string, params?: { after?: number; limit?: number }) => {

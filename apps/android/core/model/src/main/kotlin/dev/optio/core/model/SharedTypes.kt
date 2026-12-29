@@ -211,6 +211,7 @@ data class AgentLogEntry(
 @Serializable(with = ClaudeAuthMode.Companion::class)
 enum class ClaudeAuthMode(override val raw: String) : RawEnum {
     API_KEY("api-key"),
+    OAUTH_TOKEN("oauth-token"),
     MAX_SUBSCRIPTION("max-subscription"),
     VERTEX_AI("vertex-ai"),
     BEDROCK("bedrock"),
@@ -798,6 +799,11 @@ data class ContainerSpec(
     val nodeSelector: Map<String, String>? = null,
     /** Kubernetes tolerations for pod scheduling (raw V1Toleration objects). */
     val tolerations: List<JsonElement>? = null,
+    /**
+     * The Kubernetes RuntimeClass the pod runs under (gVisor, Kata); unset =
+     * the cluster's default runtime (docs/agent-policy.md).
+     */
+    val runtimeClassName: String? = null,
     /** Pod annotations (e.g. karpenter.sh/do-not-disrupt). */
     val annotations: Map<String, String>? = null,
     /** Override the default termination grace period (seconds). */
@@ -810,6 +816,12 @@ data class ContainerSpec(
     val preStop: List<String>? = null,
     /** Kubernetes service account name for the pod (for workload identity). */
     val serviceAccountName: String? = null,
+    /** UID the main container runs as. */
+    val runAsUser: Double? = null,
+    /** Seccomp profile for the main container. */
+    val seccompProfile: String? = null,
+    /** AppArmor profile for the main container. */
+    val appArmorProfile: String? = null,
 ) {
     @Serializable(with = ImagePullPolicy.Companion::class)
     enum class ImagePullPolicy(override val raw: String) : RawEnum {
@@ -1424,6 +1436,9 @@ data class PullRequest(
     val draft: Boolean,
     val headSha: String,
     val baseBranch: String,
+    /** The target repository, independent of the head fork. */
+    val baseRepo: String? = null,
+    val baseRepoId: String? = null,
     /** The PR's head / source branch, when the platform reports it. */
     val headBranch: String? = null,
     /** `owner/repo` the head branch lives in (differs from the base repo for a fork), when known. */
@@ -1450,6 +1465,7 @@ data class PullRequest(
 data class CICheck(
     val name: String,
     val status: Status,
+    /** GitHub's conclusion as reported (GitLab's job status mapped onto it); read it with `classifyCheckConclusion`. */
     val conclusion: Conclusion? = null,
 ) {
     @Serializable(with = Status.Companion::class)
@@ -1466,9 +1482,14 @@ data class CICheck(
     @Serializable(with = Conclusion.Companion::class)
     enum class Conclusion(override val raw: String) : RawEnum {
         SUCCESS("success"),
-        FAILURE("failure"),
+        NEUTRAL("neutral"),
         SKIPPED("skipped"),
+        FAILURE("failure"),
         CANCELLED("cancelled"),
+        TIMED_OUT("timed_out"),
+        ACTION_REQUIRED("action_required"),
+        STARTUP_FAILURE("startup_failure"),
+        STALE("stale"),
         /** Fallback for raw values this client does not know about yet. */
         UNKNOWN("__unknown__");
 
@@ -1476,9 +1497,30 @@ data class CICheck(
     }
 }
 
+/** Provider statuses for display, separate from the watcher's merge-policy inputs. */
+@Serializable
+data class PrCheckDetails(
+    val checks: List<Check>,
+    /** One source was unavailable or the page limit may have hidden checks. */
+    val partial: Boolean,
+    /** GitHub only granted access to workflow summaries. */
+    val workflowsOnly: Boolean? = null,
+) {
+    @Serializable
+    data class Check(
+        val name: String,
+        val status: String,
+        val url: String? = null,
+        val optional: Boolean? = null,
+    )
+}
+
 @Serializable
 data class Review(
     val author: String,
+    /** Provider identifiers for the reviewer and the commit they actually reviewed. */
+    val authorId: String? = null,
+    val commitId: String? = null,
     val state: State,
     val body: String,
 ) {
@@ -1932,6 +1974,13 @@ data class LocalHost(
      */
     val refreshLimits: Boolean? = null,
     /**
+     * Whether the connected daemon can look up a Claude Code or Codex session
+     * started outside Optio on the machine, so it can be claimed into Optio
+     * (`POST /api/local/hosts/:id/claim`). Live, so false whenever the host is
+     * offline.
+     */
+    val claimSessions: Boolean? = null,
+    /**
      * A remote workspace's provider ("coder", "codespaces", "daytona", "e2b")
      * when the machine is a workspace Optio started for a piece of work
      * (docs/remote-workspaces.md); "machine" (or absent, from older servers):
@@ -2065,6 +2114,8 @@ sealed interface LocalTerminalSpec {
          * supports a headless resume (Claude Code: `claude -p --resume`).
          */
         val resumeSessionId: String? = null,
+        /** Server-issued claim. The daemon validates the transcript and liveness again at spawn. */
+        val claimSession: Boolean? = null,
         /** Model override passed to the agent CLI (`--model` / `-m`), when set. */
         val model: String? = null,
         /**
@@ -2243,8 +2294,55 @@ data class LocalTranscriptEntry(
     val at: String? = null,
 )
 
+/** A native Claude or Codex child, scoped to one Optio session. */
+@Serializable
+data class SessionSubagent(
+    val id: String,
+    val parentId: String? = null,
+    val runtime: Runtime,
+    val name: String,
+    val status: Status,
+    val startedAt: String? = null,
+    val lastActivityAt: String? = null,
+    val entryCount: Double,
+    val toolCalls: Double,
+    val usage: JsonElement? = null,
+) {
+    @Serializable(with = Runtime.Companion::class)
+    enum class Runtime(override val raw: String) : RawEnum {
+        CLAUDE("claude"),
+        CODEX("codex"),
+        /** Fallback for raw values this client does not know about yet. */
+        UNKNOWN("__unknown__");
+
+        companion object : RawEnumSerializer<Runtime>("dev.optio.core.model.SessionSubagent.Runtime", entries, UNKNOWN)
+    }
+
+    @Serializable(with = Status.Companion::class)
+    enum class Status(override val raw: String) : RawEnum {
+        RUNNING("running"),
+        COMPLETED("completed"),
+        INTERRUPTED("interrupted"),
+        FAILED("failed"),
+        UNKNOWN_VALUE("unknown"),
+        /** Fallback for raw values this client does not know about yet. */
+        UNKNOWN("__unknown__");
+
+        companion object : RawEnumSerializer<Status>("dev.optio.core.model.SessionSubagent.Status", entries, UNKNOWN)
+    }
+}
+
+/** Summary snapshot plus newly appended history, numbered independently per child. */
+@Serializable
+data class SubagentBatch(
+    val agent: SessionSubagent,
+    val entries: List<LocalTranscriptEntry>,
+)
+
 @Serializable
 data class LocalTerminal(
+    /** In session lists, the number of recorded native child agents. */
+    val subagentCount: Double? = null,
     val id: String,
     val hostId: String,
     /** Null only in auth-disabled dev installs. */
@@ -2388,6 +2486,7 @@ sealed interface LocalDaemonMessage {
         val claudeCredentials: Boolean? = null,
         /** The daemon answers `transcript-request` (reads a finished session's conversation off disk). */
         val transcriptBackfill: Boolean? = null,
+        val subagentBackfill: Boolean? = null,
         /** The daemon answers `dirs` (adds / removes an allowlisted directory when asked from Optio). */
         val manageDirs: Boolean? = null,
         /** The daemon runs agents through a model provider (`spec.provider`). */
@@ -2396,6 +2495,8 @@ sealed interface LocalDaemonMessage {
         val awsProfiles: List<String>? = null,
         /** The daemon answers `limits-refresh` (reads Codex's limits on request). */
         val refreshLimits: Boolean? = null,
+        /** The daemon answers `session-lookup` (finds a session to claim on the machine). */
+        val claimSessions: Boolean? = null,
         /**
          * The daemon answers its terminals' queries (cursor position, device
          * attributes, colors) itself and drops the viewers' answers: a program
@@ -2417,6 +2518,14 @@ sealed interface LocalDaemonMessage {
         val dirs: List<LocalHostDir>? = null,
         val path: String? = null,
         val error: String? = null,
+    ) : LocalDaemonMessage
+
+    @Serializable
+    data class SessionLookupResult(
+        val requestId: String,
+        val session: LocalClaimableSession? = null,
+        val error: String? = null,
+        val code: LocalSessionLookupError? = null,
     ) : LocalDaemonMessage
 
     @Serializable
@@ -2487,6 +2596,12 @@ sealed interface LocalDaemonMessage {
     ) : LocalDaemonMessage
 
     @Serializable
+    data class Subagent(
+        val terminalId: String,
+        val batch: SubagentBatch,
+    ) : LocalDaemonMessage
+
+    @Serializable
     data class Transcript(
         val terminalId: String,
         val entries: List<LocalTranscriptEntry>,
@@ -2494,6 +2609,7 @@ sealed interface LocalDaemonMessage {
 
     @Serializable
     data class TranscriptBackfill(
+        val subagent: SubagentBatch? = null,
         val requestId: String,
         val terminalId: String,
         val entries: List<LocalTranscriptEntry>,
@@ -2548,6 +2664,7 @@ sealed interface LocalDaemonMessage {
             "hello" -> json.decodeFromJsonElement(Hello.serializer(), element.withoutDiscriminator())
             "limits-refresh-result" -> json.decodeFromJsonElement(LimitsRefreshResult.serializer(), element.withoutDiscriminator())
             "dirs-result" -> json.decodeFromJsonElement(DirsResult.serializer(), element.withoutDiscriminator())
+            "session-lookup-result" -> json.decodeFromJsonElement(SessionLookupResult.serializer(), element.withoutDiscriminator())
             "credentials-result" -> json.decodeFromJsonElement(CredentialsResult.serializer(), element.withoutDiscriminator())
             "started" -> json.decodeFromJsonElement(Started.serializer(), element.withoutDiscriminator())
             "spawn-error" -> json.decodeFromJsonElement(SpawnError.serializer(), element.withoutDiscriminator())
@@ -2558,6 +2675,7 @@ sealed interface LocalDaemonMessage {
             "preview" -> json.decodeFromJsonElement(Preview.serializer(), element.withoutDiscriminator())
             "links" -> json.decodeFromJsonElement(Links.serializer(), element.withoutDiscriminator())
             "usage" -> json.decodeFromJsonElement(Usage.serializer(), element.withoutDiscriminator())
+            "subagent" -> json.decodeFromJsonElement(Subagent.serializer(), element.withoutDiscriminator())
             "transcript" -> json.decodeFromJsonElement(Transcript.serializer(), element.withoutDiscriminator())
             "transcript-backfill" -> json.decodeFromJsonElement(TranscriptBackfill.serializer(), element.withoutDiscriminator())
             "session" -> json.decodeFromJsonElement(Session.serializer(), element.withoutDiscriminator())
@@ -2574,6 +2692,7 @@ sealed interface LocalDaemonMessage {
             is Hello -> tagged("hello", json.encodeToJsonElement(Hello.serializer(), value))
             is LimitsRefreshResult -> tagged("limits-refresh-result", json.encodeToJsonElement(LimitsRefreshResult.serializer(), value))
             is DirsResult -> tagged("dirs-result", json.encodeToJsonElement(DirsResult.serializer(), value))
+            is SessionLookupResult -> tagged("session-lookup-result", json.encodeToJsonElement(SessionLookupResult.serializer(), value))
             is CredentialsResult -> tagged("credentials-result", json.encodeToJsonElement(CredentialsResult.serializer(), value))
             is Started -> tagged("started", json.encodeToJsonElement(Started.serializer(), value))
             is SpawnError -> tagged("spawn-error", json.encodeToJsonElement(SpawnError.serializer(), value))
@@ -2584,6 +2703,7 @@ sealed interface LocalDaemonMessage {
             is Preview -> tagged("preview", json.encodeToJsonElement(Preview.serializer(), value))
             is Links -> tagged("links", json.encodeToJsonElement(Links.serializer(), value))
             is Usage -> tagged("usage", json.encodeToJsonElement(Usage.serializer(), value))
+            is Subagent -> tagged("subagent", json.encodeToJsonElement(Subagent.serializer(), value))
             is Transcript -> tagged("transcript", json.encodeToJsonElement(Transcript.serializer(), value))
             is TranscriptBackfill -> tagged("transcript-backfill", json.encodeToJsonElement(TranscriptBackfill.serializer(), value))
             is Session -> tagged("session", json.encodeToJsonElement(Session.serializer(), value))
@@ -2653,6 +2773,9 @@ sealed interface LocalServerMessage {
 
     @Serializable
     data class TranscriptRequest(
+        /** Recheck a claimed history before any later backfill. */
+        val claimSession: Boolean? = null,
+        val subagentsOnly: Boolean? = null,
         val requestId: String,
         val terminalId: String,
         val agent: LocalAgentKind,
@@ -2666,6 +2789,13 @@ sealed interface LocalServerMessage {
         val requestId: String,
         val op: LocalDirOp,
         val path: String,
+    ) : LocalServerMessage
+
+    @Serializable
+    data class SessionLookup(
+        val requestId: String,
+        val sessionId: String,
+        val agent: LocalClaimAgent? = null,
     ) : LocalServerMessage
 
     data object Pong : LocalServerMessage
@@ -2685,6 +2815,7 @@ sealed interface LocalServerMessage {
             "limits-refresh" -> json.decodeFromJsonElement(LimitsRefresh.serializer(), element.withoutDiscriminator())
             "transcript-request" -> json.decodeFromJsonElement(TranscriptRequest.serializer(), element.withoutDiscriminator())
             "dirs" -> json.decodeFromJsonElement(Dirs.serializer(), element.withoutDiscriminator())
+            "session-lookup" -> json.decodeFromJsonElement(SessionLookup.serializer(), element.withoutDiscriminator())
             "pong" -> Pong
             else -> null
         }
@@ -2700,12 +2831,64 @@ sealed interface LocalServerMessage {
             is LimitsRefresh -> tagged("limits-refresh", json.encodeToJsonElement(LimitsRefresh.serializer(), value))
             is TranscriptRequest -> tagged("transcript-request", json.encodeToJsonElement(TranscriptRequest.serializer(), value))
             is Dirs -> tagged("dirs", json.encodeToJsonElement(Dirs.serializer(), value))
+            is SessionLookup -> tagged("session-lookup", json.encodeToJsonElement(SessionLookup.serializer(), value))
             is Pong -> tagged("pong")
             is Unknown -> value.raw
         }
 
         override fun unknown(raw: JsonElement): LocalServerMessage = Unknown(raw)
     }
+}
+
+/** The agents whose sessions can be claimed: the two that resume by id. */
+@Serializable(with = LocalClaimAgent.Companion::class)
+enum class LocalClaimAgent(override val raw: String) : RawEnum {
+    CLAUDE_CODE("claude-code"),
+    CODEX("codex"),
+    /** Fallback for raw values this client does not know about yet. */
+    UNKNOWN("__unknown__");
+
+    companion object : RawEnumSerializer<LocalClaimAgent>("dev.optio.core.model.LocalClaimAgent", entries, UNKNOWN)
+}
+
+/** A session the machine found for `session-lookup`. */
+@Serializable
+data class LocalClaimableSession(
+    val agent: LocalClaimAgent,
+    val sessionId: String,
+    /**
+     * The directory the session ran in, spelled as the allowlist spells it
+     * (the transcript's `cwd`, under one of the machine's allowlisted dirs).
+     * Absent with `code: "outside_allowlist"`, where `cwd` says where it ran.
+     */
+    val dir: String? = null,
+    /** The working directory the transcript recorded. */
+    val cwd: String,
+    /** When the transcript was last written (ISO). */
+    val lastActivityAt: String? = null,
+    /**
+     * Why the session looks open in another terminal (a live `claude` process
+     * registered for it, a Codex holding its rollout open, a write in the last
+     * minute), or absent. Claiming it then would put two agents on one
+     * transcript.
+     */
+    val live: String? = null,
+)
+
+/**
+ * Why a session can't be claimed: no transcript for that id on the machine,
+ * it ran in a directory the machine doesn't share with Optio, or that
+ * directory is gone.
+ */
+@Serializable(with = LocalSessionLookupError.Companion::class)
+enum class LocalSessionLookupError(override val raw: String) : RawEnum {
+    NOT_FOUND("not_found"),
+    OUTSIDE_ALLOWLIST("outside_allowlist"),
+    DIR_MISSING("dir_missing"),
+    /** Fallback for raw values this client does not know about yet. */
+    UNKNOWN("__unknown__");
+
+    companion object : RawEnumSerializer<LocalSessionLookupError>("dev.optio.core.model.LocalSessionLookupError", entries, UNKNOWN)
 }
 
 @Serializable(with = LocalDirOp.Companion::class)
@@ -2841,14 +3024,27 @@ data class LocalChangedEvent(
 
 // region mcp.ts
 
+@Serializable(with = McpServerTransport.Companion::class)
+enum class McpServerTransport(override val raw: String) : RawEnum {
+    STDIO("stdio"),
+    HTTP("http"),
+    /** Fallback for raw values this client does not know about yet. */
+    UNKNOWN("__unknown__");
+
+    companion object : RawEnumSerializer<McpServerTransport>("dev.optio.core.model.McpServerTransport", entries, UNKNOWN)
+}
+
 @Serializable
 data class McpServerConfig(
     val id: String,
     val name: String,
-    val command: String,
+    val command: String? = null,
     val args: List<String>,
     val env: Map<String, String>? = null,
     val installCommand: String? = null,
+    val transport: McpServerTransport? = null,
+    val url: String? = null,
+    val headers: Map<String, String>? = null,
     /** "global" or repo URL */
     val scope: String,
     val repoUrl: String? = null,
@@ -2872,10 +3068,13 @@ data class CreateMcpServerInput(
     val name: String,
     /** `me` makes it the caller's private server; the organization's (default) need an admin. */
     val owner: ResourceOwner? = null,
-    val command: String,
+    val command: String? = null,
     val args: List<String>? = null,
     val env: Map<String, String>? = null,
     val installCommand: String? = null,
+    val transport: McpServerTransport? = null,
+    val url: String? = null,
+    val headers: Map<String, String>? = null,
     val repoUrl: String? = null,
     val enabled: Boolean? = null,
 )
@@ -2887,6 +3086,9 @@ data class UpdateMcpServerInput(
     val args: List<String>? = null,
     val env: Map<String, String>? = null,
     val installCommand: String? = null,
+    val transport: McpServerTransport? = null,
+    val url: String? = null,
+    val headers: Map<String, String>? = null,
     val enabled: Boolean? = null,
 )
 
@@ -3360,6 +3562,7 @@ enum class PersistentAgentWakeSource(override val raw: String) : RawEnum {
     SENTRY("sentry"),
     ALERTMANAGER("alertmanager"),
     DATADOG("datadog"),
+    JENKINS("jenkins"),
     SYSTEM("system"),
     INITIAL("initial"),
     /** Fallback for raw values this client does not know about yet. */
@@ -4081,6 +4284,22 @@ data class SessionChatEvent(
 
 // region sign-in.ts
 
+@Serializable(with = SignInProviderName.Companion::class)
+enum class SignInProviderName(override val raw: String) : RawEnum {
+    BITBUCKET("bitbucket"),
+    GITEA("gitea"),
+    GITHUB("github"),
+    GITLAB("gitlab"),
+    GOOGLE("google"),
+    LDAP("ldap"),
+    OIDC("oidc"),
+    SAML("saml"),
+    /** Fallback for raw values this client does not know about yet. */
+    UNKNOWN("__unknown__");
+
+    companion object : RawEnumSerializer<SignInProviderName>("dev.optio.core.model.SignInProviderName", entries, UNKNOWN)
+}
+
 @Serializable(with = OidcPreset.Companion::class)
 enum class OidcPreset(override val raw: String) : RawEnum {
     ADFS("adfs"),
@@ -4098,8 +4317,55 @@ enum class OidcPreset(override val raw: String) : RawEnum {
     companion object : RawEnumSerializer<OidcPreset>("dev.optio.core.model.OidcPreset", entries, UNKNOWN)
 }
 
+/** What every provider shares: who gets in, and what they become. */
+@Serializable
+data class SignInAccessSettings(
+    /**
+     * Groups (as the provider names them) whose members become deployment
+     * admins and admins of the organization workspace. Empty: only the
+     * person who completed setup, and whoever they add.
+     */
+    val adminGroups: List<String>? = null,
+    /** Only members of one of these groups may sign in. Empty: everyone the provider knows. */
+    val requiredGroups: List<String>? = null,
+    /**
+     * Everyone who signs in joins the organization workspace (default off:
+     * each person gets a workspace of their own, as without this setting).
+     */
+    val autoJoinOrganization: Boolean? = null,
+    /** The workspace role people get when they auto-join (default member). */
+    val defaultRole: DefaultRole? = null,
+    /** Link only a unique, provider-verified email; disabled by default. */
+    val linkByEmail: Boolean? = null,
+) {
+    @Serializable(with = DefaultRole.Companion::class)
+    enum class DefaultRole(override val raw: String) : RawEnum {
+        MEMBER("member"),
+        VIEWER("viewer"),
+        /** Fallback for raw values this client does not know about yet. */
+        UNKNOWN("__unknown__");
+
+        companion object : RawEnumSerializer<DefaultRole>("dev.optio.core.model.SignInAccessSettings.DefaultRole", entries, UNKNOWN)
+    }
+}
+
 @Serializable
 data class OidcSettings(
+    /**
+     * Groups (as the provider names them) whose members become deployment
+     * admins and admins of the organization workspace. Empty: only the
+     * person who completed setup, and whoever they add.
+     */
+    val adminGroups: List<String>? = null,
+    /** Only members of one of these groups may sign in. Empty: everyone the provider knows. */
+    val requiredGroups: List<String>? = null,
+    /**
+     * Everyone who signs in joins the organization workspace (default off:
+     * each person gets a workspace of their own, as without this setting).
+     */
+    val autoJoinOrganization: Boolean? = null,
+    /** The workspace role people get when they auto-join (default member). */
+    val defaultRole: DefaultRole? = null,
     /** Link only a unique, provider-verified email; disabled by default. */
     val linkByEmail: Boolean? = null,
     val preset: OidcPreset? = null,
@@ -4132,6 +4398,16 @@ data class OidcSettings(
     /** Skip certificate verification (test labs only). */
     val insecureSkipVerify: Boolean? = null,
 ) {
+    @Serializable(with = DefaultRole.Companion::class)
+    enum class DefaultRole(override val raw: String) : RawEnum {
+        MEMBER("member"),
+        VIEWER("viewer"),
+        /** Fallback for raw values this client does not know about yet. */
+        UNKNOWN("__unknown__");
+
+        companion object : RawEnumSerializer<DefaultRole>("dev.optio.core.model.OidcSettings.DefaultRole", entries, UNKNOWN)
+    }
+
     @Serializable(with = TokenAuthMethod.Companion::class)
     enum class TokenAuthMethod(override val raw: String) : RawEnum {
         CLIENT_SECRET_POST("client_secret_post"),
@@ -4208,7 +4484,22 @@ data class SignInProviderTestResult(
 
 @Serializable
 data class LdapSignInSettings(
-    /** A provider-verified unique email may link to an existing account; disabled by default. */
+    /**
+     * Groups (as the provider names them) whose members become deployment
+     * admins and admins of the organization workspace. Empty: only the
+     * person who completed setup, and whoever they add.
+     */
+    val adminGroups: List<String>? = null,
+    /** Only members of one of these groups may sign in. Empty: everyone the provider knows. */
+    val requiredGroups: List<String>? = null,
+    /**
+     * Everyone who signs in joins the organization workspace (default off:
+     * each person gets a workspace of their own, as without this setting).
+     */
+    val autoJoinOrganization: Boolean? = null,
+    /** The workspace role people get when they auto-join (default member). */
+    val defaultRole: DefaultRole? = null,
+    /** Link only a unique, provider-verified email; disabled by default. */
     val linkByEmail: Boolean? = null,
     /** ldap:// or ldaps:// URL, e.g. ldaps://ad.example.com:636 */
     val url: String,
@@ -4241,6 +4532,16 @@ data class LdapSignInSettings(
      */
     val trustEmail: Boolean? = null,
 ) {
+    @Serializable(with = DefaultRole.Companion::class)
+    enum class DefaultRole(override val raw: String) : RawEnum {
+        MEMBER("member"),
+        VIEWER("viewer"),
+        /** Fallback for raw values this client does not know about yet. */
+        UNKNOWN("__unknown__");
+
+        companion object : RawEnumSerializer<DefaultRole>("dev.optio.core.model.LdapSignInSettings.DefaultRole", entries, UNKNOWN)
+    }
+
     @Serializable(with = GroupMode.Companion::class)
     enum class GroupMode(override val raw: String) : RawEnum {
         MEMBER_OF("memberOf"),
@@ -4288,16 +4589,24 @@ data class PublicSignInProvider(
     }
 }
 
-/** Common account linking; group admission is a later split. */
-@Serializable
-data class SignInAccessSettings(
-    /** A provider-verified unique email may link to an existing account; disabled by default. */
-    val linkByEmail: Boolean? = null,
-)
-
 @Serializable
 data class SamlSettings(
-    /** A provider-verified unique email may link to an existing account; disabled by default. */
+    /**
+     * Groups (as the provider names them) whose members become deployment
+     * admins and admins of the organization workspace. Empty: only the
+     * person who completed setup, and whoever they add.
+     */
+    val adminGroups: List<String>? = null,
+    /** Only members of one of these groups may sign in. Empty: everyone the provider knows. */
+    val requiredGroups: List<String>? = null,
+    /**
+     * Everyone who signs in joins the organization workspace (default off:
+     * each person gets a workspace of their own, as without this setting).
+     */
+    val autoJoinOrganization: Boolean? = null,
+    /** The workspace role people get when they auto-join (default member). */
+    val defaultRole: DefaultRole? = null,
+    /** Link only a unique, provider-verified email; disabled by default. */
     val linkByEmail: Boolean? = null,
     /** The identity provider's metadata URL (entry point, entity ID, certificates). */
     val metadataUrl: String? = null,
@@ -4335,12 +4644,37 @@ data class SamlSettings(
      * provider's allowed domains.
      */
     val trustEmail: Boolean? = null,
-)
+) {
+    @Serializable(with = DefaultRole.Companion::class)
+    enum class DefaultRole(override val raw: String) : RawEnum {
+        MEMBER("member"),
+        VIEWER("viewer"),
+        /** Fallback for raw values this client does not know about yet. */
+        UNKNOWN("__unknown__");
+
+        companion object : RawEnumSerializer<DefaultRole>("dev.optio.core.model.SamlSettings.DefaultRole", entries, UNKNOWN)
+    }
+}
 
 /** A self-hosted Gitea or Forgejo: an OAuth2 application on it (OpenID Connect underneath). */
 @Serializable
 data class GiteaSettings(
-    /** A provider-verified unique email may link to an existing account; disabled by default. */
+    /**
+     * Groups (as the provider names them) whose members become deployment
+     * admins and admins of the organization workspace. Empty: only the
+     * person who completed setup, and whoever they add.
+     */
+    val adminGroups: List<String>? = null,
+    /** Only members of one of these groups may sign in. Empty: everyone the provider knows. */
+    val requiredGroups: List<String>? = null,
+    /**
+     * Everyone who signs in joins the organization workspace (default off:
+     * each person gets a workspace of their own, as without this setting).
+     */
+    val autoJoinOrganization: Boolean? = null,
+    /** The workspace role people get when they auto-join (default member). */
+    val defaultRole: DefaultRole? = null,
+    /** Link only a unique, provider-verified email; disabled by default. */
     val linkByEmail: Boolean? = null,
     /** The server's URL, e.g. https://git.example.com */
     val baseUrl: String,
@@ -4349,7 +4683,17 @@ data class GiteaSettings(
     /** PEM bundle of the CA behind the server's certificate. */
     val caPem: String? = null,
     val insecureSkipVerify: Boolean? = null,
-)
+) {
+    @Serializable(with = DefaultRole.Companion::class)
+    enum class DefaultRole(override val raw: String) : RawEnum {
+        MEMBER("member"),
+        VIEWER("viewer"),
+        /** Fallback for raw values this client does not know about yet. */
+        UNKNOWN("__unknown__");
+
+        companion object : RawEnumSerializer<DefaultRole>("dev.optio.core.model.GiteaSettings.DefaultRole", entries, UNKNOWN)
+    }
+}
 
 /**
  * Bitbucket Cloud (an OAuth consumer). The person's groups are the
@@ -4690,6 +5034,20 @@ data class Ticket(
 
 typealias TicketProviderConfig = Map<String, JsonElement>
 
+/** What a provider's connection test (the "Test" button) found. */
+@Serializable
+data class TicketConnectionTest(
+    val ok: Boolean,
+    /** Why not, for people: never a token or a response body. */
+    val error: String? = null,
+    val serverTitle: String? = null,
+    val version: String? = null,
+    /** What the server says it is (`Cloud`, `Server`, `DataCenter`). */
+    val deploymentType: String? = null,
+    /** Display name of the account the credentials belong to. */
+    val user: String? = null,
+)
+
 // endregion
 
 // region triggers.ts
@@ -4724,6 +5082,7 @@ enum class TriggerType(override val raw: String) : RawEnum {
     SENTRY("sentry"),
     ALERTMANAGER("alertmanager"),
     DATADOG("datadog"),
+    JENKINS("jenkins"),
     /** Fallback for raw values this client does not know about yet. */
     UNKNOWN("__unknown__");
 
@@ -4734,8 +5093,8 @@ enum class TriggerType(override val raw: String) : RawEnum {
  * Triggers fed by a provider's event stream rather than a poll or a generic
  * URL. GitHub, Slack, Linear, Jira, PagerDuty and Sentry sign their
  * deliveries and GitLab sends a shared token, so each has one workspace-wide
- * receiver (`/api/webhooks/<provider>`); Pylon, Alertmanager (Grafana) and
- * Datadog can't sign, so each of their triggers has its own shared secret
+ * receiver (`/api/webhooks/<provider>`); Pylon, Alertmanager (Grafana),
+ * Datadog and Jenkins can't sign, so each of their triggers has its own shared secret
  * and its own URL (`/api/hooks/<provider>/<trigger id>`).
  */
 @Serializable(with = EventTriggerType.Companion::class)
@@ -4750,6 +5109,7 @@ enum class EventTriggerType(override val raw: String) : RawEnum {
     SENTRY("sentry"),
     ALERTMANAGER("alertmanager"),
     DATADOG("datadog"),
+    JENKINS("jenkins"),
     /** Fallback for raw values this client does not know about yet. */
     UNKNOWN("__unknown__");
 
@@ -4768,6 +5128,7 @@ enum class SelfSecretTriggerType(override val raw: String) : RawEnum {
     PYLON("pylon"),
     ALERTMANAGER("alertmanager"),
     DATADOG("datadog"),
+    JENKINS("jenkins"),
     /** Fallback for raw values this client does not know about yet. */
     UNKNOWN("__unknown__");
 
@@ -5583,6 +5944,77 @@ data class DatadogEvent(
     val payload: Map<String, JsonElement>,
 )
 
+/**
+ * Jenkins builds. Jenkins doesn't sign webhooks, so each trigger has its own
+ * URL and shared secret, sent as `X-Optio-Secret` (or `Authorization:
+ * Bearer`, or basic auth). The body is the Notification plugin's JSON
+ * (`{ name, url, build: { number, phase, status, full_url, scm, parameters } }`)
+ * or the flat shape a Jenkinsfile `post` step sends (`{ job, number, result,
+ * url, branch, commit, repo, changeId }`); docs/jenkins.md has the snippet.
+ */
+@Serializable(with = JenkinsEventKind.Companion::class)
+enum class JenkinsEventKind(override val raw: String) : RawEnum {
+    STARTED("started"),
+    SUCCEEDED("succeeded"),
+    FAILED("failed"),
+    UNSTABLE("unstable"),
+    ABORTED("aborted"),
+    NOT_BUILT("not_built"),
+    /** Fallback for raw values this client does not know about yet. */
+    UNKNOWN("__unknown__");
+
+    companion object : RawEnumSerializer<JenkinsEventKind>("dev.optio.core.model.JenkinsEventKind", entries, UNKNOWN)
+}
+
+@Serializable
+data class JenkinsTriggerConfig(
+    /** The shared secret the delivery must carry (minted on create, shown once). */
+    val secret: String? = null,
+    /** Which build results fire this trigger (empty / missing = any finished build, not `started`). */
+    val events: List<JenkinsEventKind>? = null,
+    /**
+     * Jobs, by full name (`folder/app/main`) or short name, case-insensitive;
+     * `*` matches any run of characters (`app/&#42;` = every branch of a
+     * multibranch job). Empty = any.
+     */
+    val jobs: List<String>? = null,
+    /** Branches (`main`, `release/&#42;`), without `origin/` or `refs/heads/`; `*` as in `jobs`. Empty = any. */
+    val branches: List<String>? = null,
+)
+
+/** One normalized Jenkins build notification. */
+@Serializable
+data class JenkinsEvent(
+    /** What happened; null for a phase no trigger fires on (queued, or a phase with no result). */
+    val kind: JenkinsEventKind? = null,
+    /**
+     * The job's full name as Jenkins has it (`JOB_NAME`: `folder/app/main`; a
+     * multibranch branch `feature/x` is `folder/app/feature%2Fx`).
+     */
+    val job: String,
+    /** The job's own name (the last segment). */
+    val jobName: String,
+    val number: Double? = null,
+    /** The build's page. */
+    val url: String,
+    /** Raw phase (`STARTED`, `COMPLETED`, `FINALIZED`), when sent. */
+    val phase: String? = null,
+    /** Raw result (`SUCCESS`, `FAILURE`, `UNSTABLE`, `ABORTED`, `NOT_BUILT`), when sent. */
+    val status: String? = null,
+    /** The branch built, without `origin/` or `refs/heads/`. */
+    val branch: String? = null,
+    val commit: String? = null,
+    val repoUrl: String? = null,
+    /** A multibranch pipeline's change request (PR / MR number), when building one. */
+    val changeId: String? = null,
+    val durationMs: Double? = null,
+    val parameters: Map<String, String>,
+    /** The end of the build's log, when the sender included it. */
+    val log: String,
+    /** The whole delivery, for prompts that need a field the summary doesn't carry. */
+    val payload: Map<String, JsonElement>,
+)
+
 // endregion
 
 // region workflow.ts
@@ -5617,6 +6049,7 @@ enum class WorkflowTriggerType(override val raw: String) : RawEnum {
     SENTRY("sentry"),
     ALERTMANAGER("alertmanager"),
     DATADOG("datadog"),
+    JENKINS("jenkins"),
     /** Fallback for raw values this client does not know about yet. */
     UNKNOWN("__unknown__");
 
@@ -5725,6 +6158,9 @@ data class Workspace(
     val slug: String,
     val description: String? = null,
     val createdBy: String? = null,
+    val organization: Boolean? = null,
+    val accessGroups: List<String>? = null,
+    val accessGroupsRole: WorkspaceRole? = null,
     val allowDockerInDocker: Boolean,
     /**
      * Email domains whose people join this workspace when they sign in
@@ -5770,12 +6206,33 @@ data class CreateWorkspaceInput(
     val description: String? = null,
 )
 
+/**
+ * A deployment admin who is an admin of a workspace through the grant (while
+ * deployment admins are admins of every workspace): listed with the
+ * workspace's members so its people see everyone who can act in it.
+ */
+@Serializable
+data class WorkspaceDeploymentAdmin(
+    val userId: String,
+    val email: String,
+    val displayName: String,
+    val avatarUrl: String? = null,
+    /** Their own membership role in the workspace; null when they aren't a member. */
+    val membershipRole: WorkspaceRole? = null,
+)
+
 @Serializable
 data class WorkspaceSummary(
     val id: String,
     val name: String,
     val slug: String,
     val role: WorkspaceRole,
+    /**
+     * The role comes from being a deployment admin (while deployment admins are
+     * admins of every workspace, `deployment-admins.all-workspaces`), not from a
+     * membership: they aren't a member, or only with a lower role.
+     */
+    val viaDeploymentAdmin: Boolean? = null,
 )
 
 /** Where a person's work ran last: a pod, or a machine and a directory on it. */

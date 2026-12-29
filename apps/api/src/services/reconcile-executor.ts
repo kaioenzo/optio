@@ -6,7 +6,13 @@ import {
 } from "./git-platform/gitlab.js";
 import { loadResumeFacts, type ResumeFacts } from "./resume-facts.js";
 import { ciFailurePrompt, rebaseTarget } from "./resume-prompts.js";
-import { pullRequestBlocker } from "./auto-merge-guard.js";
+import {
+  autoMergeSettingBlocker,
+  hasHeadApproval,
+  matchesGitHubTarget,
+  pullRequestBlocker,
+} from "./auto-merge-guard.js";
+import { auditAutoMerge } from "./audit.js";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { updatedAtMatches } from "../utils/pg-timestamp.js";
 import { db } from "../db/client.js";
@@ -41,7 +47,7 @@ import {
 } from "@optio/shared";
 import * as taskService from "./task-service.js";
 import { enqueueReconcile } from "./reconcile-queue.js";
-import { resetRunAttempt, stopPreviousAttempt } from "./run-log-service.js";
+import { insertLog, resetRunAttempt, stopPreviousAttempt } from "./run-log-service.js";
 import { classifyGitHubFailure, type GitHubFailure } from "./git-platform/github.js";
 import { logger } from "../logger.js";
 
@@ -227,9 +233,15 @@ async function applyRepoTransition(
     await scheduleBackoffReconcile(snapshot.run.ref, patch.reconcileBackoffUntil);
     return { status: "applied", reason: `transition:${action.to}` };
   } catch (err) {
-    // StateRaceError means another worker won; treat as stale.
+    // StateRaceError means another worker won; treat as stale. So is an
+    // invalid transition, a run the retention emptied included
+    // (RunPrunedError, services/pruned-run.ts, whose message is its reason).
     const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes("StateRace") || msg.includes("Invalid state transition")) {
+    if (
+      msg.includes("StateRace") ||
+      msg.includes("Invalid state transition") ||
+      (err instanceof Error && err.name === "InvalidTransitionError")
+    ) {
       return { status: "stale", reason: msg };
     }
     return { status: "error", reason: msg, error: err };
@@ -326,13 +338,39 @@ async function applyDeferWithBackoff(
 ): Promise<ExecuteOutcome> {
   const id = snapshot.run.ref.id;
   const version = snapshot.run.status.updatedAt;
-  const casResult = await casUpdate(tableForKind(snapshot.run.kind), id, version, {
+  const patch = {
     reconcileBackoffUntil: new Date(untilMs),
     reconcileAttempts: snapshot.run.status.reconcileAttempts + 1,
-  });
-  if (casResult === "stale") {
-    return { status: "stale", reason: "cas_failed_defer_backoff" };
+  };
+  const prError = snapshot.readErrors.find((e) => e.source === "pr");
+  const message = prError
+    ? ["Could not refresh PR status.", prError.summary].filter(Boolean).join(" ")
+    : null;
+  const retryAfter = patch.reconcileBackoffUntil.toISOString();
+  if (
+    message &&
+    snapshot.run.kind === "repo" &&
+    snapshot.run.status.state === TaskState.PR_OPENED
+  ) {
+    // Write the warning in the same transaction as the cooldown. A stale
+    // pass must not leave a line on a newer attempt of the task.
+    const row = await db.transaction(async (tx) => {
+      if ((await casUpdate("tasks", id, version, patch, tx)) === "stale") return null;
+      return insertLog(
+        { taskId: id },
+        { stream: "stderr", logType: "error", content: `${message} Retrying after ${retryAfter}.` },
+        tx,
+      );
+    });
+    if (!row) return { status: "stale", reason: "cas_failed_defer_backoff" };
+    await taskService
+      .publishTaskLogRow(id, row)
+      .catch(() => logger.warn({ runId: id }, "Could not publish PR read warning"));
+  } else {
+    const casResult = await casUpdate(tableForKind(snapshot.run.kind), id, version, patch);
+    if (casResult === "stale") return { status: "stale", reason: "cas_failed_defer_backoff" };
   }
+  if (message) logger.warn({ runId: id, message, retryAfter }, "reconcile.pr_read_failed");
   return { status: "applied", reason: "backoff_written" };
 }
 
@@ -403,7 +441,12 @@ async function applyResumeAgent(
   // They take seconds to read: a task that moved on meanwhile (another pass
   // already resumed it) is stale, not resumed twice.
   const facts = await loadResumeFacts(snapshot, action.resumeReason);
-  if (!(await versionStillMatches("tasks", taskId, status.updatedAt))) {
+  // A CI resume records the failure it acts on in that same check, so one
+  // failure is resumed once: the resumed task is back in pr_opened as soon
+  // as its agent starts, the PR still failing until the agent pushes, and a
+  // row that still said "pending" would resume it again on every pass.
+  const consumed = action.resumeReason === "ci_failure" ? CI_FAILING : null;
+  if (!(await versionStillMatches("tasks", taskId, status.updatedAt, consumed))) {
     return { status: "stale", reason: "cas_failed_resume" };
   }
   const { prompt, trigger, jobSuffix, freshSession } = buildResumeContext(action.resumeReason, {
@@ -425,6 +468,14 @@ async function applyResumeAgent(
     }
     await taskService.transitionTask(taskId, TaskState.QUEUED, `auto_resume_${jobSuffix}`);
   } catch (err) {
+    // Nothing was resumed. If the row is still as this pass left it, the
+    // failure goes back to unseen so the next pass acts on it; if a
+    // transition did land (needs_attention), the row keeps saying why.
+    if (consumed) {
+      await versionStillMatches("tasks", taskId, status.updatedAt, {
+        prChecksStatus: status.prChecksStatus,
+      }).catch(() => false);
+    }
     const msg = err instanceof Error ? err.message : String(err);
     if (msg.includes("Invalid state transition") || msg.includes("StateRace")) {
       return { status: "stale", reason: msg };
@@ -454,6 +505,8 @@ async function applyLaunchReview(snapshot: WorldSnapshot): Promise<ExecuteOutcom
   const { launchReview } = await import("./review-service.js");
   try {
     await launchReview(taskId);
+    // The checks this pass read go on the row now that it has acted on them.
+    await recordObservedChecks(snapshot);
     return { status: "applied", reason: "review_launched" };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -468,6 +521,11 @@ async function applyAutoMergePr(snapshot: WorldSnapshot): Promise<ExecuteOutcome
   const taskId = snapshot.run.ref.id;
   const status = snapshot.run.status;
   const spec = snapshot.run.spec;
+  // With the deployment's merge confirmation on, only a setting a person
+  // confirmed merges by itself (auto-merge-guard.ts).
+  const guarded = snapshot.settings.mergeConfirmationRequired === true;
+  const notConfirmed = guarded ? autoMergeSettingBlocker(snapshot) : null;
+  if (notConfirmed) return { status: "skipped", reason: notConfirmed };
   if (!status.prUrl) {
     return { status: "skipped", reason: "no_pr_url" };
   }
@@ -475,9 +533,17 @@ async function applyAutoMergePr(snapshot: WorldSnapshot): Promise<ExecuteOutcome
   if (!parsed) return { status: "skipped", reason: "unparseable_pr_url" };
   const headSha = snapshot.pr?.headSha;
   if (!headSha) return { status: "skipped", reason: "missing_pr_head" };
+  // The checks this pass read go on the row whether or not the merge goes
+  // through: a merge the host refuses, or one still waiting, ends the pass
+  // before the decision's own refresh of the PR fields. (A row that moved on
+  // is not written; the steps below find that out for themselves, as before.)
+  await recordObservedChecks(snapshot);
 
   const { getGitPlatformForRepo } = await import("./git-token-service.js");
-  const platformResult = await getGitPlatformForRepo(spec.repoUrl, {}).catch(() => null);
+  const platformResult = await getGitPlatformForRepo(spec.repoUrl, {
+    workspaceId: spec.workspaceId,
+    server: true,
+  }).catch(() => null);
   if (!platformResult) {
     return { status: "error", reason: "no_platform", error: new Error("git platform unavailable") };
   }
@@ -487,19 +553,38 @@ async function applyAutoMergePr(snapshot: WorldSnapshot): Promise<ExecuteOutcome
     // since the decision. Never turn an API error into permission to merge.
     const pr = await platform.getPullRequest(ri, parsed.prNumber);
     if (pr.headSha !== headSha) return { status: "stale", reason: "pr_head_changed" };
+    if (
+      platform.type === "github" &&
+      (snapshot.pr?.targetMismatch ||
+        snapshot.pr?.baseRepoId !== pr.baseRepoId ||
+        !matchesGitHubTarget(ri, spec.repoUrl, status.prUrl, parsed.prNumber, pr))
+    ) {
+      return { status: "stale", reason: "pr_target_mismatch" };
+    }
     if (pr.merged || pr.state !== "open") {
       return { status: "stale", reason: "pr_state_changed" };
     }
     if (mergeStatusPending(pr.mergeStatus)) {
       return await autoMergeNotReady(snapshot, parsed.prNumber, pr.mergeStatus);
     }
-    const blocker = pullRequestBlocker(pr, await platform.getReviews(ri, parsed.prNumber));
+    const reviews = await platform.getReviews(
+      ri,
+      parsed.prNumber,
+      guarded ? { all: true } : undefined,
+    );
+    const blocker = pullRequestBlocker(pr, reviews);
     if (blocker === "pr_not_mergeable" && platform.type === "gitlab") {
       return await autoMergeNotReady(snapshot, parsed.prNumber, pr.mergeStatus);
     }
+    if (guarded && blocker === "pr_changes_requested") {
+      const label = `${parsed.platform === "gitlab" ? "MR !" : "PR #"}${parsed.prNumber}`;
+      return await reviewerStillAsksForChanges(snapshot, label);
+    }
     if (blocker) return { status: "skipped", reason: blocker };
     const { determineCheckStatus } = await import("../workers/pr-watcher-worker.js");
-    const checksStatus = determineCheckStatus(await platform.getCIChecks(ri, headSha));
+    const checksStatus = determineCheckStatus(
+      await platform.getCIChecks(ri, headSha, { forMerge: true }),
+    );
     if (checksStatus === "pending" || checksStatus === "failing") {
       return { status: "stale", reason: `pr_checks_${checksStatus}` };
     }
@@ -525,6 +610,18 @@ async function applyAutoMergePr(snapshot: WorldSnapshot): Promise<ExecuteOutcome
       }
     }
 
+    const { currentMergePolicy } = await import("./reconcile-snapshot.js");
+    const policy = await currentMergePolicy(snapshot);
+    if (!policy || !snapshot.settings.autoMerge || snapshot.settings.cautiousMode)
+      return { status: "stale", reason: "merge_policy_changed" };
+    if (
+      (policy.reviewRequired ||
+        snapshot.settings.reviewEnabled ||
+        snapshot.settings.hasReviewSubtask) &&
+      !(await hasHeadApproval(platform, ri, reviews, headSha))
+    )
+      return { status: "skipped", reason: "current_approval_required" };
+
     // The platform enforces this SHA atomically if another push races the
     // final read. Manual merges omit it and retain their existing behavior.
     await platform.mergePullRequest(ri, parsed.prNumber, "squash", headSha);
@@ -538,6 +635,8 @@ async function applyAutoMergePr(snapshot: WorldSnapshot): Promise<ExecuteOutcome
     logger.warn({ err, taskId, prNumber: parsed.prNumber }, "auto-merge failed");
     return { status: "error", reason: `merge_failed:${msg}`, error: err };
   }
+
+  void auditAutoMerge({ taskId, prUrl: status.prUrl, prNumber: parsed.prNumber });
 
   // Persist PR state then transition. CAS guards both writes.
   const version = status.updatedAt;
@@ -791,11 +890,40 @@ async function applyRequeueRun(
 }
 
 /** The run's row is still at the snapshot's version (a CAS that writes nothing). */
+const CI_FAILING = { prChecksStatus: "failing" } as const;
+
+/**
+ * Put the checks status this pass read from the PR on the task row, under
+ * the snapshot's version and without moving it (the pass's later writes
+ * still match). False when the row moved on meanwhile.
+ */
+async function recordObservedChecks(snapshot: WorldSnapshot): Promise<boolean> {
+  const run = snapshot.run;
+  if (run.kind !== "repo" || !snapshot.pr) return true;
+  if (run.status.prChecksStatus === snapshot.pr.checksStatus) return true;
+  return versionStillMatches("tasks", run.ref.id, run.status.updatedAt, {
+    prChecksStatus: snapshot.pr.checksStatus,
+  });
+}
+
+/**
+ * Whether the row is still at `version`, as a write that leaves the version
+ * alone. `checks` (task rows) goes on the row in that same statement.
+ */
 async function versionStillMatches(
   table: "tasks" | "workflow_runs" | "pr_reviews" | "persistent_agents",
   id: string,
   version: Date,
+  checks?: { prChecksStatus: string | null } | null,
 ): Promise<boolean> {
+  if (checks) {
+    const rows = await db
+      .update(tasks)
+      .set({ prChecksStatus: checks.prChecksStatus, updatedAt: sql`${tasks.updatedAt}` })
+      .where(and(eq(tasks.id, id), updatedAtMatches(tasks.updatedAt, version)))
+      .returning({ id: tasks.id });
+    return rows.length > 0;
+  }
   const t =
     table === "tasks"
       ? tasks
@@ -819,10 +947,11 @@ async function casUpdate(
   id: string,
   version: Date,
   patch: Record<string, unknown>,
+  executor: Pick<typeof db, "update"> = db,
 ): Promise<"applied" | "stale"> {
   const payload = { ...patch, updatedAt: new Date() };
   if (table === "tasks") {
-    const rows = await db
+    const rows = await executor
       .update(tasks)
       .set(payload)
       .where(and(eq(tasks.id, id), updatedAtMatches(tasks.updatedAt, version)))
@@ -830,7 +959,7 @@ async function casUpdate(
     return rows.length > 0 ? "applied" : "stale";
   }
   if (table === "pr_reviews") {
-    const rows = await db
+    const rows = await executor
       .update(prReviews)
       .set(payload)
       .where(and(eq(prReviews.id, id), updatedAtMatches(prReviews.updatedAt, version)))
@@ -838,7 +967,7 @@ async function casUpdate(
     return rows.length > 0 ? "applied" : "stale";
   }
   if (table === "persistent_agents") {
-    const rows = await db
+    const rows = await executor
       .update(persistentAgents)
       .set(payload)
       .where(
@@ -847,7 +976,7 @@ async function casUpdate(
       .returning({ id: persistentAgents.id });
     return rows.length > 0 ? "applied" : "stale";
   }
-  const rows = await db
+  const rows = await executor
     .update(workflowRuns)
     .set(payload)
     .where(and(eq(workflowRuns.id, id), updatedAtMatches(workflowRuns.updatedAt, version)))
@@ -905,6 +1034,35 @@ function githubCooldownDeadlineMs(
         untilMs: nowMs + parseIntEnv("OPTIO_GITHUB_AUTH_COOLDOWN_MS", 60 * 60_000),
         incrementAttempts: false,
       };
+  }
+}
+
+/**
+ * The guarded merge found a reviewer whose latest review still requests
+ * changes, while the snapshot's review status (the latest review overall)
+ * let the merge through: a later approval by someone else. That disagreement
+ * doesn't clear by itself, so rather than skip the merge on every pass, the
+ * task goes to a person (needs attention) with the reason.
+ */
+async function reviewerStillAsksForChanges(
+  snapshot: WorldSnapshot,
+  label: string,
+): Promise<ExecuteOutcome> {
+  // Only an open task is handed over; a failed one just doesn't merge.
+  if (snapshot.run.kind !== "repo" || snapshot.run.status.state !== TaskState.PR_OPENED) {
+    return { status: "skipped", reason: "pr_changes_requested" };
+  }
+  try {
+    await taskService.transitionTask(
+      snapshot.run.ref.id,
+      TaskState.NEEDS_ATTENTION,
+      "auto_merge_changes_requested",
+      `Not merging ${label} automatically: a reviewer still requests changes (a later approval by someone else doesn't clear it)`,
+    );
+    return { status: "applied", reason: "auto_merge_changes_requested" };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { status: "stale", reason: msg };
   }
 }
 

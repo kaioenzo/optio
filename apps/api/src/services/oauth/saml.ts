@@ -59,27 +59,69 @@ function toPem(cert: string): string {
 
 /** Every certificate in a PEM bundle (or one bare base64 certificate). */
 function splitCerts(bundle: string): string[] {
-  const pems = bundle.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g);
-  if (pems) return pems.map((p) => p.trim());
+  const begin = "-----BEGIN CERTIFICATE-----";
+  const end = "-----END CERTIFICATE-----";
+  const pems: string[] = [];
+  let cursor = 0;
+  while (cursor < bundle.length) {
+    const start = bundle.indexOf(begin, cursor);
+    if (start < 0) break;
+    const finish = bundle.indexOf(end, start + begin.length + 1);
+    if (finish < 0) break;
+    cursor = finish + end.length;
+    pems.push(bundle.slice(start, cursor));
+  }
+  if (pems.length) return pems;
   return bundle.trim() ? [toPem(bundle)] : [];
+}
+
+/**
+ * An XML document, or a throw saying what is wrong with it. Whatever the parser
+ * reports as an `error` (not well-formed, but it could carry on) is refused like
+ * a fatal one, and parsing stops there: this reads text from outside (identity
+ * provider metadata, an assertion), so nothing is recovered or guessed at.
+ */
+async function parseXml(xml: string) {
+  const { DOMParser } = await import("@xmldom/xmldom");
+  let problem: string | null = null;
+  try {
+    const doc = new DOMParser({
+      // xmldom 0.9: one function for every level, and a throw from it (or any
+      // fatal error) ends the parse with a ParseError.
+      onError: (level, message) => {
+        if (level === "warning") return;
+        problem ??= message;
+        throw new Error(message);
+      },
+    }).parseFromString(xml, "text/xml");
+    // A CDATA section after the root element is kept as a child of the
+    // document without a report: nothing but comments, processing
+    // instructions and white space belongs beside the root.
+    for (let node = doc.firstChild; node; node = node.nextSibling) {
+      const stray =
+        node.nodeType === node.CDATA_SECTION_NODE ||
+        (node.nodeType === node.TEXT_NODE && /\S/.test(node.nodeValue ?? ""));
+      if (stray) throw new Error("Unexpected content outside root element");
+    }
+    if (doc.documentElement) return doc;
+  } catch (err) {
+    problem ??= err instanceof Error ? err.message : String(err);
+  }
+  throw new Error(problem ?? "empty document");
 }
 
 /** The identity provider an IdP metadata document describes. */
 export async function parseIdpMetadata(xml: string): Promise<SamlIdp> {
   if (/<!\s*(?:DOCTYPE|ENTITY)\b/i.test(xml))
     throw new Error("SAML metadata must not declare document types or entities");
-  const { DOMParser } = await import("@xmldom/xmldom");
-  const problems: string[] = [];
-  const doc = new DOMParser({
-    errorHandler: {
-      warning: () => {},
-      error: (msg: string) => problems.push(msg),
-      fatalError: (msg: string) => problems.push(msg),
-    },
-  }).parseFromString(xml, "text/xml");
-  if (problems.length > 0 || !doc?.documentElement) {
-    throw new Error(`The metadata isn't valid XML: ${problems[0] ?? "empty document"}`);
-  }
+  // A byte-order mark says how the file was encoded and isn't part of the
+  // document (metadata saved by Windows tools starts with one), and a pasted
+  // document often has a blank line or spaces before its XML declaration,
+  // which the parser refuses there. Only this leading run is dropped, and
+  // only for metadata: an assertion is parsed exactly as it was verified.
+  const doc = await parseXml(xml.replace(/^\uFEFF/, "").trimStart()).catch((err: Error) => {
+    throw new Error(`The metadata isn't valid XML: ${err.message}`);
+  });
   const idp = doc.getElementsByTagNameNS(MD_NS, "IDPSSODescriptor").item(0);
   if (!idp) {
     throw new Error("The metadata has no IDPSSODescriptor — is it the identity provider's?");
@@ -132,7 +174,7 @@ async function fetchMetadata(settings: SamlSettings, fresh: boolean): Promise<Sa
   const cached = metadataCache.get(url);
   if (!fresh && cached && Date.now() - cached.fetchedAt < METADATA_TTL_MS) return cached.idp;
   try {
-    const send = oidcFetch(settings)!;
+    const send = oidcFetch(settings);
     const res = await send(url, {
       headers: { Accept: "application/samlmetadata+xml, application/xml, text/xml" },
       signal: AbortSignal.timeout(15_000),
@@ -309,6 +351,17 @@ function attribute(
   return [];
 }
 
+/** Whether the assertion carries the attribute (configured, else a default name) at all. */
+function hasAttribute(
+  attributes: Record<string, unknown>,
+  configured: string | null | undefined,
+  defaults: string[],
+): boolean {
+  const names = configured?.trim() ? [configured.trim()] : defaults;
+  const keys = new Set(Object.keys(attributes).map((k) => k.toLowerCase()));
+  return names.some((name) => keys.has(name.toLowerCase()));
+}
+
 /** `CN=Optio Admins,OU=Groups,DC=example,DC=com` → `Optio Admins`. */
 function cnOf(value: string): string | null {
   const m = /^\s*cn=((?:\\.|[^,])+)/i.exec(value);
@@ -354,6 +407,12 @@ export function samlProfileToUser(profile: Profile, settings: SamlSettings): OAu
   for (const value of attribute(attributes, settings.groupsAttribute, DEFAULT_ATTRIBUTES.groups)) {
     for (const g of [value, cnOf(value)]) if (g && !groups.includes(g)) groups.push(g);
   }
+  // No groups attribute at all is no statement about them.
+  const groupsClaimMissing = !hasAttribute(
+    attributes,
+    settings.groupsAttribute,
+    DEFAULT_ATTRIBUTES.groups,
+  );
 
   // The identity provider signed the assertion that carries the address, but
   // whether people can set their own there is the deployment's to say.
@@ -367,6 +426,7 @@ export function samlProfileToUser(profile: Profile, settings: SamlSettings): OAu
     emailVerifiedByProvider: trusted,
     directoryEmail: !!email && !trusted,
     groups,
+    ...(groupsClaimMissing ? { groupsClaimMissing } : {}),
   };
 }
 
@@ -486,8 +546,9 @@ export class SamlProvider implements OAuthProvider {
     }
     // Node-SAML 5 checks signatures, audience and time windows. Check the
     // signed bearer confirmation's recipient and request binding as well.
-    const { DOMParser } = await import("@xmldom/xmldom");
-    const assertion = new DOMParser().parseFromString(profile.getAssertionXml!(), "text/xml");
+    const assertion = await parseXml(profile.getAssertionXml!()).catch(() => {
+      throw new Error("The signed SAML assertion can't be read back as XML");
+    });
     const confirmations = assertion.getElementsByTagNameNS(
       "urn:oasis:names:tc:SAML:2.0:assertion",
       "SubjectConfirmationData",

@@ -1,4 +1,10 @@
 "use client";
+import { MyNotifications } from "@/components/notifications/my-notifications";
+import { EmailSettings } from "@/components/settings/email-settings";
+import { UndeliveredNotifications } from "@/components/settings/undelivered-notifications";
+
+import { DirectorySyncSettings } from "@/components/settings/directory-sync-settings";
+import { AuditRetentionCard } from "@/components/audit/audit-retention-card";
 
 import { useOptioChatStore } from "@/hooks/use-optio-chat";
 import { AgentChoice } from "@/components/agent-choice";
@@ -40,6 +46,7 @@ import { RemoteWorkspaceConnections } from "@/components/settings/remote-workspa
 import { ModelProvidersManager } from "@/components/settings/model-providers-manager";
 import { useFeatures } from "@/hooks/use-features";
 import { ticketSourceOptions } from "@/components/settings/ticket-sources";
+import { TicketRoundTrip } from "@/components/settings/ticket-round-trip";
 import {
   JIRA_AUTH_OPTIONS,
   JIRA_FLAVOR_OPTIONS,
@@ -51,7 +58,14 @@ import {
   missingJiraFields,
 } from "@/components/settings/jira-provider-form";
 import { WorkspaceCreationSettings } from "@/components/settings/workspace-creation-settings";
+import { SharedGitTokenSettings } from "@/components/settings/shared-git-token-settings";
 import { OnboardingSettings } from "@/components/settings/onboarding-settings";
+import { RunRetentionSettings } from "@/components/settings/run-retention-settings";
+import { DeploymentAdminsAllWorkspaces } from "@/components/settings/deployment-admins-all-workspaces";
+import { AgentWorkSettings } from "@/components/settings/agent-work-settings";
+import { CredentialUseSearch } from "@/components/settings/credential-use-search";
+import { GitLabBotSettings } from "@/components/settings/gitlab-bot-settings";
+import { MergeConfirmationSettings } from "@/components/settings/merge-confirmation-settings";
 import { SignInSettings } from "@/components/settings/sign-in-settings";
 import { ReviewAgentPicker } from "@/components/review-agent-picker";
 import { AgentIcon, BrandIcon, brandFor } from "@/components/brand-icon";
@@ -83,6 +97,8 @@ import {
   Tag,
   TemplateVars,
 } from "@/components/settings/settings-ui";
+import { useInstalledSkills } from "@/hooks/use-installed-skills";
+import { SkillSyncError } from "@/components/settings/skill-sync-error";
 import { inputClass } from "@/components/ui/input";
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
@@ -189,6 +205,7 @@ function DefaultReviewEditor() {
   const [reviewEffort, setReviewEffort] = useState("medium");
   const [reviewThinking, setReviewThinking] = useState(true);
   const [reviewTestCommand, setReviewTestCommand] = useState("");
+  const [reviewDepth, setReviewDepth] = useState<"thorough" | "light">("thorough");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
 
@@ -209,6 +226,7 @@ function DefaultReviewEditor() {
         if (s) {
           if (s.defaultReviewAgentType) setReviewAgentType(s.defaultReviewAgentType as AgentType);
           if (s.defaultReviewModel) setReviewModel(s.defaultReviewModel);
+          if (s.reviewDepth === "light") setReviewDepth("light");
         }
       })
       .finally(() => setLoading(false));
@@ -235,6 +253,21 @@ function DefaultReviewEditor() {
             { value: "on_ci_pass", label: "After CI passes" },
             { value: "on_pr", label: "When the PR opens" },
             { value: "manual", label: "Manual only" },
+          ]}
+        />
+      </Field>
+
+      <Field
+        label="Depth"
+        help="Light reads the diff only: no test command, half the turns, the top findings. A repo can set its own."
+      >
+        <Segmented
+          value={reviewDepth}
+          onChange={setReviewDepth}
+          aria-label="Default review depth"
+          options={[
+            { value: "thorough", label: "Thorough" },
+            { value: "light", label: "Light" },
           ]}
         />
       </Field>
@@ -333,6 +366,7 @@ function DefaultReviewEditor() {
               await api.updateOptioSettings({
                 defaultReviewAgentType: reviewAgentType,
                 defaultReviewModel: reviewModel || null,
+                reviewDepth,
               });
               toast.success("Review defaults saved");
             } catch (err) {
@@ -358,11 +392,13 @@ function ListRow({
   tags,
   detail,
   actions,
+  children,
 }: {
   title: ReactNode;
   tags?: ReactNode;
   detail?: ReactNode;
   actions: ReactNode;
+  children?: ReactNode;
 }) {
   return (
     <li className="flex items-center gap-3 px-3 py-2.5">
@@ -372,6 +408,7 @@ function ListRow({
           {tags}
         </div>
         {detail && <p className="text-xs text-text-muted mt-0.5 truncate">{detail}</p>}
+        {children}
       </div>
       <div className="flex items-center gap-1 shrink-0">{actions}</div>
     </li>
@@ -1045,8 +1082,7 @@ function GlobalSkills() {
 
 function MarketplaceSkills() {
   const { userId, isAdmin, loaded } = useCurrentUser();
-  const [skills, setSkills] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
+  const { skills, setSkills, loading, refresh } = useInstalledSkills();
   const [showAdd, setShowAdd] = useState(false);
   const [name, setName] = useState("");
   const [sourceUrl, setSourceUrl] = useState("");
@@ -1054,18 +1090,6 @@ function MarketplaceSkills() {
   const [subpath, setSubpath] = useState("");
   const [agentTypes, setAgentTypes] = useState<string[]>(["claude-code"]);
   const [scope, setScope] = useState<PickedScope>("organization");
-
-  const refresh = () => {
-    api
-      .listInstalledSkills()
-      .then((res) => setSkills(res.skills))
-      .catch(() => {});
-  };
-
-  useEffect(() => {
-    refresh();
-    setLoading(false);
-  }, []);
 
   const resetForm = () => {
     setShowAdd(false);
@@ -1154,11 +1178,7 @@ function MarketplaceSkills() {
                       <Tag>{skill.agentTypes.join(", ")}</Tag>
                     )}
                     {!skill.enabled && <Tag tone="warning">disabled</Tag>}
-                    {skill.lastSyncError && (
-                      <Tag tone="error" title={skill.lastSyncError}>
-                        sync failed
-                      </Tag>
-                    )}
+                    {skill.lastSyncError && <Tag tone="error">sync failed</Tag>}
                   </>
                 }
                 detail={
@@ -1178,9 +1198,11 @@ function MarketplaceSkills() {
                             try {
                               await api.syncInstalledSkill(skill.id);
                               toast.success("Sync queued");
-                              setTimeout(refresh, 1500);
-                            } catch {
-                              toast.error("Sync failed to queue");
+                              void refresh();
+                            } catch (err) {
+                              toast.error(
+                                err instanceof Error ? err.message : "Sync failed to queue",
+                              );
                             }
                           }}
                           className={BTN_ROW}
@@ -1223,7 +1245,9 @@ function MarketplaceSkills() {
                     )}
                   </>
                 }
-              />
+              >
+                <SkillSyncError error={skill.lastSyncError} />
+              </ListRow>
             );
           }}
         />
@@ -1312,7 +1336,7 @@ function MarketplaceSkills() {
                   setSkills((prev) => [...prev, res.skill]);
                   resetForm();
                   toast.success("Skill installed; syncing in background");
-                  setTimeout(refresh, 2500);
+                  void refresh();
                 } catch (err) {
                   toast.error(err instanceof Error ? err.message : "Could not install skill");
                 }
@@ -1334,12 +1358,20 @@ function AuthenticationSettings() {
     <>
       <SignInSettings />
       <WorkspaceCreationSettings />
+      <SharedGitTokenSettings />
       <OnboardingSettings />
+      <DeploymentAdminsAllWorkspaces />
+      <RunRetentionSettings />
+      <AgentWorkSettings />
+      <CredentialUseSearch />
+
+      <MergeConfirmationSettings />
     </>
   );
 }
 
 function OptioAgentSettings() {
+  const { authDisabled } = useCurrentUser();
   const [runtime, setRuntime] = useState("claude-code");
   const [agentOptions, setAgentOptions] = useState<Record<string, string | boolean>>({});
   const [model, setModel] = useState(DEFAULT_OPTIO_AGENT_MODEL);
@@ -1432,7 +1464,7 @@ function OptioAgentSettings() {
       <AgentChoice
         aria-label="Assistant harness"
         runtime={runtime}
-        runtimes={["claude-code", "codex", "copilot", "gemini", "opencode", "cursor"].map(
+        runtimes={["claude-code", "codex", "copilot", "gemini", "opencode", "cursor", "pi"].map(
           (value) => ({ value }),
         )}
         agentOptions={{
@@ -1504,6 +1536,12 @@ function OptioAgentSettings() {
             {CONTROLLER_TOOL_CATEGORIES.map((category) => (
               <div key={category.name} className="p-3 rounded-lg bg-bg border border-border">
                 <h4 className="text-xs font-medium mb-2">{category.name}</h4>
+                {authDisabled && category.name === "Reviews" && (
+                  <p className="mb-2 text-xs text-text-muted">
+                    Review changes and PR merges require sign-in. Your choices for those tools take
+                    effect when sign-in is enabled. Read-only tools are still available.
+                  </p>
+                )}
                 <div className="space-y-1.5">
                   {category.tools.map((tool) => (
                     <label
@@ -1795,6 +1833,22 @@ function TicketIntegration() {
   }, [offeredSources, newProviderSource]);
   const [providerConfig, setProviderConfig] = useState<Record<string, string>>({});
   const [savingProvider, setSavingProvider] = useState(false);
+  // A provider belongs to one workspace: its tickets become work there only.
+  // The admin picks among their own workspaces, starting from the one open.
+  const [workspaces, setWorkspaces] = useState<Array<{ id: string; name: string }>>([]);
+  const [currentWorkspaceId, setCurrentWorkspaceId] = useState<string | null>(null);
+  const [newProviderWorkspace, setNewProviderWorkspace] = useState<string | null>(null);
+  const providerWorkspaceId = newProviderWorkspace ?? currentWorkspaceId;
+
+  useEffect(() => {
+    api
+      .listWorkspaces()
+      .then((res) => {
+        setWorkspaces(res.workspaces);
+        setCurrentWorkspaceId(res.currentWorkspaceId ?? null);
+      })
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     api
@@ -1834,11 +1888,16 @@ function TicketIntegration() {
         newProviderSource === "jira"
           ? jiraProviderConfig(providerConfig)
           : { ...providerConfig, label: "optio" };
-      await api.createTicketProvider({ source: newProviderSource, config });
+      await api.createTicketProvider({
+        source: newProviderSource,
+        config,
+        ...(providerWorkspaceId ? { workspaceId: providerWorkspaceId } : {}),
+      });
       const res = await api.listTicketProviders();
       setProviders(res.providers);
       setShowAddProvider(false);
       setProviderConfig({});
+      setNewProviderWorkspace(null);
       setNewProviderSource("github");
       toast.success("Ticket provider added");
     } catch (err) {
@@ -1858,6 +1917,22 @@ function TicketIntegration() {
       toast.success("Provider removed");
     } catch {
       toast.error("Failed to remove provider");
+    }
+  };
+
+  const handleMoveProvider = async (id: string, workspaceId: string) => {
+    const name = workspaces.find((w) => w.id === workspaceId)?.name ?? "that workspace";
+    if (!confirm(`Give this ticket provider to ${name}? Its tickets will become work there only.`))
+      return;
+    try {
+      await api.moveTicketProvider(id, workspaceId);
+      const res = await api.listTicketProviders();
+      setProviders(res.providers);
+      toast.success(`Provider moved to ${name}`);
+    } catch (err) {
+      toast.error("Failed to move provider", {
+        description: err instanceof Error ? err.message : "Unknown error",
+      });
     }
   };
 
@@ -1915,7 +1990,7 @@ function TicketIntegration() {
     return (
       <SectionCard label={label} hint={hint} bodyClassName="p-4">
         <p className="text-xs text-text-muted">
-          Ticket providers are the deployment's own; a deployment admin adds and manages them.
+          A deployment admin adds ticket providers and chooses the workspace each belongs to.
         </p>
       </SectionCard>
     );
@@ -1979,6 +2054,7 @@ function TicketIntegration() {
                         <span className="text-sm font-medium capitalize">{p.source}</span>
                         {!p.enabled && <Tag tone="error">Disabled</Tag>}
                         {p.hasAuthFailure && p.enabled && <Tag tone="error">Token invalid</Tag>}
+                        {p.needsWorkspace && <Tag tone="error">Needs a workspace</Tag>}
                       </div>
                       <p className="text-xs text-text-muted truncate">
                         {p.source === "github" &&
@@ -1993,9 +2069,42 @@ function TicketIntegration() {
                           `${p.config.host ?? "gitlab.com"}/${p.config.projectPath ?? p.config.groupPath}`}
                         {p.source === "jira" && jiraProviderSummary(p.config)}
                       </p>
+                      <p className="text-xs text-text-muted truncate">
+                        {p.workspaceId
+                          ? `Workspace: ${p.workspaceName ?? "unknown"}`
+                          : p.routing === "deployment"
+                            ? p.needsWorkspace
+                              ? "No workspace yet: each ticket follows whichever workspace registered its repo"
+                              : "No workspace: each ticket follows its repo"
+                            : "Its workspace was deleted: not syncing until it is given one"}
+                      </p>
                     </div>
                   </div>
                   <div className="flex items-center gap-1 shrink-0">
+                    {/* Sign-in off: one tenant, and the provider follows its repos. */}
+                    {workspaces.length > 0 &&
+                      !(p.routing === "deployment" && !p.needsWorkspace) && (
+                        <select
+                          aria-label={`Workspace of the ${p.source} provider`}
+                          title="The workspace this provider's tickets become work in"
+                          value={
+                            workspaces.some((w) => w.id === p.workspaceId) ? p.workspaceId : ""
+                          }
+                          onChange={(e) => {
+                            if (e.target.value) void handleMoveProvider(p.id, e.target.value);
+                          }}
+                          className={inputClass({ size: "sm", className: "w-auto" })}
+                        >
+                          {!workspaces.some((w) => w.id === p.workspaceId) && (
+                            <option value="">{p.workspaceName ?? "Choose a workspace"}</option>
+                          )}
+                          {workspaces.map((w) => (
+                            <option key={w.id} value={w.id}>
+                              {w.name}
+                            </option>
+                          ))}
+                        </select>
+                      )}
                     {(p.hasAuthFailure || !p.enabled) && (
                       <button
                         onClick={() => handleReEnableProvider(p.id)}
@@ -2028,6 +2137,7 @@ function TicketIntegration() {
                     </p>
                   </div>
                 )}
+                <TicketRoundTrip provider={p} />
               </li>
             );
           })}
@@ -2067,6 +2177,25 @@ function TicketIntegration() {
               }))}
             />
           </Field>
+          {workspaces.length > 1 && (
+            <Field
+              label="Workspace"
+              help="Its tickets become tasks, and fire ticket triggers, in this workspace only."
+            >
+              <select
+                aria-label="Workspace"
+                value={providerWorkspaceId ?? ""}
+                onChange={(e) => setNewProviderWorkspace(e.target.value)}
+                className={inputClass({ className: "w-auto" })}
+              >
+                {workspaces.map((w) => (
+                  <option key={w.id} value={w.id}>
+                    {w.name}
+                  </option>
+                ))}
+              </select>
+            </Field>
+          )}
           {newProviderSource === "jira" && (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <Field label="Jira type">
@@ -2133,7 +2262,7 @@ function TicketIntegration() {
  * (service credentials, bare secrets, MCP servers) is under Library → Connections.
  */
 function DeploymentSecrets() {
-  const { isAdmin, loaded } = useCurrentUser();
+  const { isAdmin, canManageDeploymentSecrets, loaded } = useCurrentUser();
   const [secrets, setSecrets] = useState<VisibleSecret[]>([]);
   const [loading, setLoading] = useState(true);
   const [showAdd, setShowAdd] = useState(false);
@@ -2202,7 +2331,7 @@ function DeploymentSecrets() {
       hint={hint}
       summary={secrets.length ? plural(secrets.length, "secret") : undefined}
       actions={
-        isAdmin &&
+        canManageDeploymentSecrets &&
         !showAdd && (
           <button onClick={() => setShowAdd(true)} className={BTN_HEADER}>
             <Plus className="w-3.5 h-3.5" />
@@ -2217,6 +2346,17 @@ function DeploymentSecrets() {
         connects to lives under Library → Connections.
       </p>
 
+      {secrets.some(
+        (secret) => secret.name === "CODEX_APP_SERVER_URL" && secret.scope === "global",
+      ) && (
+        <p className="text-xs text-warning">
+          Codex pods no longer use the saved app-server URL. For the default sign-in, save
+          <code> OPENAI_API_KEY</code> and set <code>CODEX_AUTH_MODE</code> to <code>api-key</code>.
+          In saved work that used the URL, choose a new sign-in under Who. To use your ChatGPT
+          login, run on My machine instead.
+        </p>
+      )}
+
       {secrets.length > 0 ? (
         <ul className={LIST}>
           {secrets.map((secret) => (
@@ -2230,7 +2370,7 @@ function DeploymentSecrets() {
               }
               tags={<Tag>{scopeTag(secret.scope)}</Tag>}
               actions={
-                isAdmin && (
+                (secret.scope === "global" ? canManageDeploymentSecrets : isAdmin) && (
                   <button
                     onClick={() => remove(secret)}
                     className={BTN_ROW_DANGER}
@@ -2246,12 +2386,15 @@ function DeploymentSecrets() {
       ) : (
         !showAdd && (
           <p className="text-xs text-text-muted">
-            No deployment secrets yet — add the agent's API key or an OAuth token here.
+            No deployment secrets yet.{" "}
+            {canManageDeploymentSecrets
+              ? "Add the agent's API key or an OAuth token here."
+              : "Ask a deployment admin to add shared credentials."}
           </p>
         )
       )}
 
-      {showAdd && (
+      {showAdd && canManageDeploymentSecrets && (
         <InsetForm>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <Field label="Name">
@@ -2320,8 +2463,10 @@ export default function SettingsPage() {
             content: (
               <>
                 <AuthenticationSettings />
+                <DirectorySyncSettings />
                 <ApiKeysManager />
                 <CredentialLifetimeSettings />
+                <AuditRetentionCard link />
                 <GitHubTokenManager />
                 <ModelProvidersManager />
               </>
@@ -2340,6 +2485,9 @@ export default function SettingsPage() {
             content: (
               <>
                 <TicketIntegration />
+                {/* @-mentions of Optio's bot on GitHub and GitLab (docs/gitlab-bot.md). */}
+                <GitLabBotSettings platform="github" />
+                <GitLabBotSettings />
                 <RemoteWorkspaceConnections />
                 <GlobalMcpServers />
                 <DeploymentSecrets />
@@ -2352,7 +2500,14 @@ export default function SettingsPage() {
             id: "notifications",
             title: "Notifications",
             description: "Choose what needs your attention and where to hear about it.",
-            content: <NotificationPreferences />,
+            content: (
+              <>
+                <MyNotifications />
+                <EmailSettings />
+                <UndeliveredNotifications />
+                <NotificationPreferences />
+              </>
+            ),
           },
         ]}
       />

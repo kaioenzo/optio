@@ -38,6 +38,15 @@ their secrets / providers / connections; `owner: "me"`; making work personal).
   events for other viewers) — and read-only to admins. Cancel / retry / run
   now / review are the owner's alone. Cost analytics count it in the
   workspace's totals.
+- **Private Job and connection activity** is visible only to its owner, even
+  when an admin performs the action. This includes actions on runs, triggers
+  and connection assignments. The action log, activity feed, counts and
+  live activity stream check both the owner recorded at the time and the
+  current owner. Sharing or deleting the resource keeps private entries
+  private. For older entries, Optio looks up the surviving resource at
+  upgrade time. Entries with no verifiable owner or workspace stay hidden
+  from signed-in users. Local development with authentication disabled
+  retains an unfiltered action log.
 - **A private persistent agent** accepts messages from its owner and from the
   owner's other private agents; the organization's agents reach only the
   organization's (`/api/internal/persistent-agents/send|broadcast`).
@@ -46,16 +55,46 @@ their secrets / providers / connections; `owner: "me"`; making work personal).
   returns the organization's (instance-wide `global` rows and this
   workspace's repo-scoped rows), the caller's own, and — for an admin —
   members' private secrets by name. An admin deletes someone's with
-  `DELETE /api/secrets/:name?scope=user&userId=<owner>`.
+  `DELETE /api/secrets/:name?scope=user&userId=<owner>` — only a member's
+  (`getMembershipRole`): a deployment admin who is admin of every workspace
+  (`OPTIO_DEPLOYMENT_ADMINS_ALL_WORKSPACES`, `docs/sign-in.md`) without
+  belonging to it keeps their own private secrets out of its admins' reach.
 - **The deployment's own** — global secrets (no workspace, written by a
-  deployment admin) and ticket providers — belong to the founding workspace
-  (the oldest; `foundingWorkspaceId`, the rule `requireDeploymentAdmin` uses).
-  Work elsewhere can't pick a global secret as a pod secret or name one in a
-  connection's or MCP server's `${{NAME}}` (`mayUseDeploymentSecrets`); the
-  provider list takes a deployment admin and never returns credentials; and
-  the Issues page shows the providers' tickets to the founding workspace and
-  deployment admins only. The deployment's fixed uses (agent sign-in, git
-  and cloud credentials) still serve every workspace.
+  deployment admin) — belong to the founding workspace (the oldest;
+  `foundingWorkspaceId`, the rule `requireDeploymentAdmin` uses). Work
+  elsewhere can't pick a global secret as a pod secret or name one in a
+  connection's or MCP server's `${{NAME}}` (`mayUseDeploymentSecrets`). The
+  deployment's fixed uses (agent sign-in, git and cloud credentials) still
+  serve every workspace.
+- **A ticket provider belongs to one workspace** (`ticket_providers.workspace_id`):
+  the one its deployment admin is in when adding it, or the one they name
+  (`workspaceId` on `POST /api/tickets/providers`); `PATCH
+/api/tickets/providers/:id` gives it another. Only a deployment admin
+  creates, lists, moves or removes providers (the list never returns
+  credentials), so a workspace admin can't point a provider at their own
+  workspace. Everything such a provider's tickets start stays in its
+  workspace: the ticket sweep creates the task there with that workspace's
+  repo row (the defaults when it has none for the repo), resolves a short
+  `owner/repo` against that workspace's repos, and fires `ticket` triggers
+  only on that workspace's work (and on work with no workspace at all: rows
+  from before workspaces, or a deployment with sign-in off). Which other
+  workspaces registered the same repo URL plays no part. The Issues page
+  shows its tickets in its workspace only, and a ticket link's status is
+  looked up with a provider the asking workspace may use. Two other states
+  (`ticketRouteOf` in `ticket-sync-service.ts`):
+  - **Deployment-wide** (`deployment_wide`, no workspace): every provider
+    that existed before providers had workspaces — the upgrade changes no
+    provider's routing — and one added with sign-in off, where there is one
+    tenant and no workspace to file it under. Each ticket follows its repo
+    as before: the `default` workspace's repo row, a row with no workspace,
+    else the one workspace that registered the URL; the Issues page shows
+    its tickets to the founding workspace and deployment admins. With
+    sign-in on, Settings → Tickets marks it **Needs a workspace** until a
+    deployment admin picks one.
+  - **Workspace deleted** (no workspace, not deployment-wide): the row
+    stays, syncs nothing and shows nothing, and is never handed to another
+    workspace or back to deployment-wide routing; Settings marks it **Needs
+    a workspace**.
 - **MCP servers, skills and prompts** have an `owner_user_id` too. Members may
   add private ones; the organization's MCP servers still need an admin. A
   prompt's name is unique per scope (`prompt_templates_scope_name_key`), not
